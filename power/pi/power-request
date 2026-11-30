@@ -7,7 +7,7 @@
 # Valide la demande (liste fermée), journalise, puis délègue à
 # `sudo -n /usr/local/sbin/power-node`, qui revalide tout.
 #
-#   off <f4blox|pve|proxmox|pbs>   éteint une machine           → job=<id> | error=busy job=<id>
+#   off <f4blox|pve|proxmox|pbs|pc> éteint une machine          → job=<id> | error=busy job=<id>
 #   off-all                        éteint le cluster (+ PBS)    → job=<id>
 #   job <id> | last                avancement (JSON, une ligne)
 #   decide <id> force|wait|abort   réponse à un job bloqué (invités qui résistent)
@@ -33,7 +33,7 @@ run() { exec sudo -n /usr/local/sbin/power-node "$@"; }
 
 case "$verb" in
     off)
-        case "$a1" in f4blox|pve|proxmox|pbs) log "$a1"; run start "$a1" "$caller" ;;
+        case "$a1" in f4blox|pve|proxmox|pbs|pc) log "$a1"; run start "$a1" "$caller" ;;
             *) log invalid; logger -t wol-pi-power "action=rejected verb=off target=invalid caller=$caller"; echo "error=rejected"; exit 2 ;;
         esac ;;
     off-all) log all; run start all "$caller" ;;

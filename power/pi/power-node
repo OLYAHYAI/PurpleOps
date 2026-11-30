@@ -26,7 +26,17 @@ NODES = {"proxmox": "10.10.10.242", "pve": "10.10.10.232", "f4blox": "10.10.10.2
 PBS_IP = "10.10.10.222"
 PORTS = {"proxmox": 8006, "pve": 8006, "f4blox": 8006, "pbs": 8007}
 IPS = dict(NODES, pbs=PBS_IP)
-TARGETS = ("f4blox", "pve", "proxmox", "pbs", "all")
+TARGETS = ("f4blox", "pve", "proxmox", "pbs", "pc", "all")
+USERS = {}                                     # compte SSH par cible (root par défaut)
+# PC portable (Windows, OpenSSH) : optionnel, joint par son IP TAILSCALE (il n'est pas
+# toujours à la maison). /etc/wol-pi/power-pc.env : PC_IP=100.x.y.z  PC_USER=<compte admin>
+PC_ENV = "/etc/wol-pi/power-pc.env"
+try:
+    _pc = dict(l.strip().split("=", 1) for l in open(PC_ENV) if "=" in l and not l.startswith("#"))
+    if re.match(r"^100\.\d+\.\d+\.\d+$", _pc.get("PC_IP", "")) and _pc.get("PC_USER"):
+        IPS["pc"], PORTS["pc"], USERS["pc"] = _pc["PC_IP"], 22, _pc["PC_USER"]
+except FileNotFoundError:
+    pass
 STATE = "/run/wol-pi-power"
 KEY = "/etc/wol-pi/power_ed25519"
 KNOWN = "/etc/wol-pi/power_known_hosts"
@@ -103,7 +113,7 @@ def ssh(target, verb, on_line=None, timeout=1800):
     cmd = ["ssh", "-i", KEY, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={KNOWN}",
            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
-           f"root@{IPS[target]}", verb]
+           "-l", USERS.get(target, "root"), IPS[target], verb]
     result = ""
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -261,6 +271,26 @@ def do_pbs(job):
     return False, False
 
 
+def do_pc(job):
+    """PC portable : `shutdown /s /t 60` (Windows), annulable pendant la minute."""
+    if not reachable("pc"):
+        job.node("pc", "déjà éteint ou en veille")
+        return True, False
+    code, res = ssh("pc", "off", timeout=60)
+    job.log(action="pc_off", node="pc", result=res.split()[0].split("=")[1])
+    if not res.startswith("result=scheduled"):
+        job.node("pc", f"échec : {res}")
+        return False, False
+    job.node("pc", "extinction dans 1 min (annulable)")
+    for _ in range(55):
+        if job.aborted():
+            ssh("pc", "cancel", timeout=30)
+            job.node("pc", "extinction annulée")
+            return False, False
+        time.sleep(1)
+    return True, True
+
+
 def run(target, jid):
     job = Job(load(jid))
     job.set(state="running", step="démarrage")
@@ -270,6 +300,9 @@ def run(target, jid):
         if target == "pbs":
             ok, off = do_pbs(job)
             to_watch = ["pbs"] if off else []
+        elif target == "pc":
+            ok, off = do_pc(job)
+            to_watch = ["pc"] if off else []
         else:
             cluster = ["proxmox", "pve", "f4blox"] if target == "all" else [target]
             if target == "all":
@@ -335,6 +368,9 @@ def main(argv):
     os.makedirs(STATE, mode=0o750, exist_ok=True)
     verb = argv[1] if len(argv) > 1 else ""
     if verb == "start" and len(argv) == 4 and argv[2] in TARGETS and IP_RE.match(argv[3]):
+        if argv[2] == "pc" and "pc" not in IPS:
+            out("error=pc_not_configured")
+            return 1
         busy = running_job()
         if busy:
             out(f"error=busy job={busy['id']}")

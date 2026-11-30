@@ -64,6 +64,8 @@ class HomePanel(
     private var powerErr: String? = null
     private var powerPolling = false
     private var piUp: Boolean? = null                          // wol-pi joignable (SSH tailnet)
+    private var piStatus: Map<String, Boolean> = emptyMap()   // état des machines vu par wol-pi (LAN)
+    private var piStatusAt = 0L                                // cache 2 min : chaque appel = 1 SSH + 1 sudo journalisés
     private var agentsOpen = false
     private var loading = false
     private val handler = Handler(Looper.getMainLooper())
@@ -96,6 +98,11 @@ class HomePanel(
                 probe = Cluster.probe(Cluster.NODES.filter { !it.inCluster })
             }
             piUp = Cluster.probePi(WolClient.host(act.applicationContext))
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (piUp != true || !WolClient.isPaired(act.applicationContext)) piStatus = emptyMap()
+            else if (now - piStatusAt > 120_000 || piStatus.isEmpty()) {
+                runCatching { PowerClient.status(act.applicationContext) }.onSuccess { piStatus = it; piStatusAt = now }
+            }
             resumePowerJob()
             loading = false
             render()
@@ -180,7 +187,7 @@ class HomePanel(
         var anyNotUp = false
         for (nd in Cluster.NODES) {
             val mn = if (nd.inCluster) m?.nodes?.firstOrNull { it.name.equals(nd.pveName, true) } else m?.pbs
-            val up: Boolean? = mn?.online ?: probe[nd.target]
+            val up: Boolean? = mn?.online ?: piStatus[nd.target] ?: probe[nd.target]
             if (up != true && nd.inCluster) anyNotUp = true
             val box = n.card(if (up == true) R.drawable.card else R.drawable.card_off, 14, 12)
             val head = n.row()
@@ -219,7 +226,7 @@ class HomePanel(
             layoutParams = n.lp().apply { topMargin = n.dp(2); bottomMargin = n.dp(4) }; minHeight = n.dp(46)
         })
         powerBlock(anyUp = Cluster.CLUSTER.any { nd ->
-            (m?.nodes?.firstOrNull { it.name.equals(nd.pveName, true) }?.online ?: probe[nd.target]) == true
+            (m?.nodes?.firstOrNull { it.name.equals(nd.pveName, true) }?.online ?: piStatus[nd.target] ?: probe[nd.target]) == true
         })
         content.addView(note("Allumer : wol-pi, sinon repli n8n / API Proxmox · Éteindre ⏻ : wol-pi arrête les invités un par un puis le nœud (shutdown +1). Tout est audité dans Wazuh."))
     }
@@ -249,6 +256,20 @@ class HomePanel(
         if (anyUp && (j == null || j.terminal)) content.addView(n.button("⏻ Tout éteindre", Neon.Kind.OUTLINE_DANGER) { confirmOff("all") }.apply {
             layoutParams = n.lp().apply { topMargin = n.dp(2); bottomMargin = n.dp(4) }; minHeight = n.dp(46)
         })
+        // PC portable : extinction seule (Wi-Fi, pas de Wake-on-LAN). Affiché s'il est configuré sur le Pi.
+        piStatus["pc"]?.let { pcUp ->
+            val pst = powerJob?.takeIf { !it.terminal || powerPolling }?.nodes?.get("pc")
+            val pc = n.card(if (pcUp) R.drawable.card else R.drawable.card_off, 14, 10)
+            val ph = n.row()
+            ph.addView(if (pcUp) n.dot(cOk, 8) else n.dot(n.faint, 8, hollow = true))
+            ph.addView(n.monoText("PC portable", 14f, if (pcUp) cText else n.soft, bold = true).apply { setPadding(n.dp(8), 0, n.dp(8), 0) })
+            ph.addView(n.ellipsize(n.text("Lenovo · Windows", 11.5f, cMuted)).apply { layoutParams = n.weight() })
+            if (pcUp) ph.addView(small(n.button("⏻", Neon.Kind.OUTLINE_DANGER) { confirmOff("pc") }).apply { contentDescription = "Éteindre le PC portable" })
+            pc.addView(ph)
+            pc.addView(n.monoText(pst ?: if (pcUp) "allumé · joint par wol-pi (Tailscale)" else "éteint, en veille ou hors ligne · rallumage manuel",
+                11f, if (pst != null) cWarn else cMuted).apply { setPadding(0, n.dp(6), 0, 0) })
+            content.addView(pc)
+        }
         // wol-pi : contrôleur d'énergie, ne peut pas se réveiller lui-même.
         val box = n.card(if (piUp == true) R.drawable.card else R.drawable.card_off, 14, 10)
         val head = n.row()
@@ -485,10 +506,11 @@ class HomePanel(
     private fun confirmOff(target: String) {
         if (!offNeedsPower()) return
         val nd = Cluster.NODES.firstOrNull { it.target == target }
-        val name = nd?.pveName ?: "tout le homelab"
+        val name = nd?.pveName ?: if (target == "pc") "le PC portable" else "tout le homelab"
         val sheet = ConfirmSheet(act, if (target == "all") "Tout éteindre ?" else "Éteindre $name ?", "⏻ Éteindre")
             .kicker("EXTINCTION · ORCHESTRÉE PAR WOL-PI · AUDITÉE")
         when (target) {
+            "pc" -> sheet.message("wol-pi lance « shutdown /s /t 60 » sur le PC : un message s'affiche à l'écran, extinction 1 min plus tard. Annulable ici pendant cette minute (ou sur le PC : shutdown /a). Les documents non enregistrés sont perdus. Rallumage : à la main (Wi-Fi, pas de Wake-on-LAN).")
             "pbs" -> sheet.message("wol-pi vérifie qu'aucun traitement ne tourne sur PBS (sauvegarde, restauration, GC, prune, verify, sync, scrub ZFS). Inactif : extinction immédiate. Occupé : PBS vérifie lui-même chaque minute et s'éteint après 2 min d'inactivité (abandon après 12 h).")
             "all" -> sheet.message("1. PBS (s'il est inactif, sinon dès la fin de ses tâches).\n2. Invités de proxmox et pve, un par un (pct/qm shutdown, ordre inverse du démarrage).\n3. Invités de F4BLOX, Wazuh en dernier.\n4. shutdown +1 sur les 3 nœuds à quelques secondes d'écart : 1 min pour annuler.\nwol-pi reste allumé pour pouvoir tout rallumer.")
                 .warn("Coupe le SOC (Wazuh, n8n, Paperclip), Pi-hole et le subnet router Tailscale. Le téléphone garde la main via wol-pi. Aucun invité n'est forcé sans ton accord.")
@@ -577,6 +599,7 @@ class HomePanel(
             delay(120_000)
         } finally {
             powerPolling = false
+            piStatusAt = 0L
             refresh()
         }
     }

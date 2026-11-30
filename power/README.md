@@ -83,6 +83,21 @@ proxmox-backup-manager garbage-collection start main
 pbs-power status                                      # state=busy tasks=1 reasons=tasks
 ```
 
+## 3 bis. PC portable (Windows, optionnel)
+Extinction seule : `shutdown /s /t 60` (message à l'écran, annulable 1 min). Pas de réveil (Wi-Fi).
+Le Pi le joint par son **IP Tailscale** (le PC n'est pas toujours à la maison).
+1. Sur le Pi : `sudo cat /etc/wol-pi/power_ed25519.pub`.
+2. Sur le PC, PowerShell **administrateur**, dans le dossier contenant `pc-power.ps1` et
+   `install-pc-power.ps1` : `.\install-pc-power.ps1 -PiKey "ssh-ed25519 AAAA… wol-pi-power"`.
+   Installe OpenSSH Server, clé seulement, pare-feu 22 ouvert à wol-pi seul, commande imposée.
+3. Recopier sur le Pi la ligne affichée (`/etc/wol-pi/power-pc.env` : `PC_IP`, `PC_USER`), puis
+   `ssh-keyscan -t ed25519 <PC_IP> | sudo tee -a /etc/wol-pi/power_known_hosts` (comparer l'empreinte).
+4. L'appli affiche la carte « PC portable » dès que le Pi la connaît (`status`).
+
+L'état des machines affiché par l'appli vient désormais du **Pi** (`status`, toutes les 2 min) avant la
+sonde du téléphone : la sonde passe par Tailscale sur chaque nœud et donnait pve « éteint » quand son
+Tailscale était hors ligne.
+
 ## 4. Tests depuis le Pi (avant l'appli)
 ```bash
 sudo -u power SSH_ORIGINAL_COMMAND="status" /usr/local/bin/power-request

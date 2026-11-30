@@ -16,7 +16,7 @@ object PowerClient {
 
     const val USER = "power"
     const val P_JOB = "power_job"          // dernier job suivi (reprise après redémarrage de l'appli)
-    val TARGETS = setOf("f4blox", "pve", "proxmox", "pbs")
+    val TARGETS = setOf("f4blox", "pve", "proxmox", "pbs", "pc")
     private val TERMINAL = setOf("done", "failed", "cancelled")
 
     data class Job(
@@ -54,6 +54,18 @@ object PowerClient {
             audit(target, r.fold({ "started" }, { if (it.message.orEmpty().contains("déjà")) "busy" else "ssh_error" }))
             r.getOrNull()?.let { saveJob(ctx, it) }
         }
+    }
+
+    /**
+     * État des machines VU PAR LE PI (LAN, ou Tailscale pour le PC) : source plus fiable
+     * que la sonde du téléphone, qui dépend de Tailscale sur chaque nœud (pve hors ligne
+     * dans Tailscale le 30/11 alors qu'il tournait). « pc » absent si non configuré.
+     */
+    suspend fun status(ctx: Context): Map<String, Boolean> {
+        val out = WolClient.exec(ctx, USER, "status")
+        if (!out.startsWith("{")) return emptyMap()
+        val j = JSONObject(out)
+        return j.keys().asSequence().associateWith { j.optBoolean(it) }
     }
 
     suspend fun job(ctx: Context, id: String): Job? = parse(WolClient.exec(ctx, USER, "job $id"))
