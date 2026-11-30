@@ -87,6 +87,11 @@ object WolKey {
         "restrict,from=\"$phoneTailscaleIp\",command=\"/usr/local/bin/wake-request\" " +
             "$ALG ${Base64.encodeToString(publicBlob(), Base64.NO_WRAP)} purpleops-wake"
 
+    /** Même clé, compte `power` du Pi (extinction) : /home/power/.ssh/authorized_keys. */
+    fun powerAuthorizedKeysLine(phoneTailscaleIp: String): String =
+        "restrict,from=\"$phoneTailscaleIp\",command=\"/usr/local/bin/power-request\" " +
+            "$ALG ${Base64.encodeToString(publicBlob(), Base64.NO_WRAP)} purpleops-power"
+
     /** Empreinte SHA256 au format OpenSSH (comme `ssh-keygen -lf`). */
     fun fingerprint(): String = WolClient.sshFingerprint(publicBlob())
 

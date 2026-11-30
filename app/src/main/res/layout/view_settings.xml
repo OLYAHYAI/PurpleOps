@@ -129,6 +129,11 @@
                 android:text="" android:textColor="@color/console_text" android:textSize="11sp" android:fontFamily="@font/jetbrains_mono"
                 android:background="@drawable/bg_console" android:padding="10dp" android:layout_marginTop="10dp"
                 android:textIsSelectable="true" android:visibility="gone" />
+            <!-- Même clé, compte `power` du Pi (extinction pilotée) -->
+            <TextView android:id="@+id/wolPowerLine" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="" android:textColor="@color/console_text" android:textSize="11sp" android:fontFamily="@font/jetbrains_mono"
+                android:background="@drawable/bg_console" android:padding="10dp" android:layout_marginTop="6dp"
+                android:textIsSelectable="true" android:visibility="gone" />
             <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Repli n8n si wol-pi est injoignable (clé X-PurpleOps-Key)"
                 android:textColor="@color/muted" android:textSize="12sp" android:paddingTop="10dp" android:paddingBottom="6dp" />
             <EditText android:id="@+id/cfgWolRelayKey" android:layout_width="match_parent" android:layout_height="wrap_content"

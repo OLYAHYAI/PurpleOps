@@ -80,11 +80,11 @@ object WolClient {
         } catch (e: Exception) { "?" }
     }
 
-    private fun newSession(host: String, repo: HostKeyRepository): com.jcraft.jsch.Session {
+    private fun newSession(host: String, repo: HostKeyRepository, user: String = USER): com.jcraft.jsch.Session {
         val jsch = JSch()
         jsch.hostKeyRepository = repo
         jsch.addIdentity(WolKey.KeystoreIdentity(), null)
-        return jsch.getSession(USER, host, 22).apply {
+        return jsch.getSession(user, host, 22).apply {
             setConfig("StrictHostKeyChecking", "yes")
             setConfig("server_host_key", HOSTKEY_ALG)
             setConfig("PreferredAuthentications", "publickey")
@@ -137,6 +137,35 @@ object WolClient {
                 msg.contains("Auth fail", true) -> "ssh_error: clé du téléphone refusée (ligne authorized_keys absente ?)"
                 else -> "ssh_error: ${e.javaClass.simpleName} ${msg.take(80)}"
             }
+        } finally { s.disconnect() }
+    }
+
+    /**
+     * Exécute [command] sur wol-pi sous le compte [user] (commande imposée côté Pi :
+     * le texte envoyé n'est qu'une demande, revalidée par le Pi). Même clé Keystore,
+     * même clé d'hôte épinglée que le réveil. Renvoie la sortie, ou lève une
+     * exception au message lisible.
+     */
+    suspend fun exec(ctx: Context, user: String, command: String): String = withContext(Dispatchers.IO) {
+        val pinned = pinnedKey(ctx)
+        if (pinned.isEmpty() || !WolKey.exists()) throw IllegalStateException("wol-pi non appairé (Réglages)")
+        val s = newSession(host(ctx), PinnedRepo(pinned), user)
+        try {
+            s.connect(12_000)
+            val ch = s.openChannel("exec") as ChannelExec
+            ch.setCommand(command)
+            val input = ch.inputStream
+            ch.connect(10_000)
+            val out = input.bufferedReader().readText().trim()
+            ch.disconnect()
+            out
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            throw IllegalStateException(when {
+                msg.contains("HostKey", true) -> "clé d'hôte de wol-pi DIFFÉRENTE de l'épinglée (refus)"
+                msg.contains("Auth fail", true) -> "clé du téléphone refusée pour « $user » (ligne authorized_keys absente ?)"
+                else -> "${e.javaClass.simpleName} ${msg.take(80)}"
+            })
         } finally { s.disconnect() }
     }
 

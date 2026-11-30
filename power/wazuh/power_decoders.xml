@@ -1,0 +1,63 @@
+<!--
+  Extinction pilotée (PurpleOps → wol-pi → nœuds / PBS). À ajouter à
+  /var/ossec/etc/decoders/local_decoder.xml (manager, CT 410).
+  Lignes journald, ex. :
+    wol-pi-power[123]: action=queued job=20261130-221500-ab12 target=all caller=100.126.112.23
+    node-power[456]: action=guest_shutdown node=pve caller=10.10.10.220 kind=ct id=420 name=velociraptor order=5
+    pbs-power[789]: action=off caller=10.10.10.220 result=deferred tasks=1 reasons=tasks
+  Un décodeur enfant par champ : l'ordre des paires key=value peut varier.
+-->
+<decoder name="wol-pi-power">
+  <program_name>^wol-pi-power$|^node-power$|^pbs-power$</program_name>
+</decoder>
+
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>action=(\S+)</regex>
+  <order>action</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>job=(\S+)</regex>
+  <order>power_job</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>target=(\S+)</regex>
+  <order>target</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>node=(\S+)</regex>
+  <order>node</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>caller=(\S+)</regex>
+  <order>caller</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>verb=(\S+)</regex>
+  <order>verb</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>result=(\S+)</regex>
+  <order>result</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex> id=(\d+) name=(\S+)</regex>
+  <order>guest_id, guest_name</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>ids=(\S+)</regex>
+  <order>guest_ids</order>
+</decoder>
+<decoder name="power-fields">
+  <parent>wol-pi-power</parent>
+  <regex>tasks=(\d+) reasons=(\S*)</regex>
+  <order>tasks, reasons</order>
+</decoder>

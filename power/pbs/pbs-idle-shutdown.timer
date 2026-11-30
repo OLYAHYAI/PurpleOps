@@ -1,0 +1,10 @@
+# Démarré à la demande par `pbs-power off` quand PBS est occupé ; JAMAIS activé
+# au démarrage (pas de `systemctl enable`) : un PBS réveillé pour une sauvegarde
+# ne doit pas s'éteindre tout seul sans qu'on l'ait demandé.
+[Unit]
+Description=PurpleOps : verification PBS inactif chaque minute
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s

@@ -1,0 +1,120 @@
+#!/bin/bash
+# pbs-power — extinction de PBS seulement quand aucun traitement ne tourne.
+#
+# Installé dans /usr/local/sbin/pbs-power (root:root 0755) sur PBS (BU, 10.10.10.222).
+# Appelé par wol-pi, clé en commande imposée dans /root/.ssh/authorized_keys :
+#   restrict,from="10.10.10.220",command="/usr/local/sbin/pbs-power" ssh-ed25519 AAAA… wol-pi-power
+# et toutes les minutes par pbs-idle-shutdown.timer (verbe `check`, local uniquement).
+#
+# « Traitement en cours » = l'un des cas suivants :
+#   - une tâche PBS active : sauvegarde (écriture), restauration (lecture), GC, prune,
+#     verify, sync… (`proxmox-backup-manager task list`, tâches sans endtime, et le
+#     fichier des tâches actives) ;
+#   - un scrub ou un resilver ZFS.
+#
+# Verbes :
+#   off     inactif → `shutdown -h now` (dans 5 s, pour que la réponse parte) → result=shutdown
+#           occupé  → démarre pbs-idle-shutdown.timer (vérifie chaque minute, éteint après
+#                     2 vérifications inactives de suite, abandon après MAX_WAIT_H heures)
+#                   → result=deferred tasks=<n> reasons=<…>
+#   cancel  arrête l'attente (timer) → result=cancelled
+#   status  state=idle|busy deferred=0|1 tasks=<n> reasons=<…>
+#   check   (timer seulement) une vérification.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+TAG=pbs-power
+RUN=/run/pbs-power
+MAX_WAIT_H=${MAX_WAIT_H:-12}
+IDLE_NEEDED=2     # minutes d'inactivité consécutives (évite le trou entre prune et GC)
+
+mkdir -p "$RUN"
+raw=${SSH_ORIGINAL_COMMAND:-${1:-}}
+verb=$(printf '%s' "${raw##* }" | tr -cd 'a-z-')
+# Filtre AVANT la valeur par défaut (sinon « local » devient « ca »).
+caller=$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}' | tr -cd '0-9a-f.:')
+caller=${caller:-local}
+# `check` n'est pas exposé à SSH
+[ -n "${SSH_ORIGINAL_COMMAND:-}" ] && [ "$verb" = check ] && verb=rejected
+
+log() { logger -t "$TAG" "action=$1 caller=$caller ${2:-}"; }
+
+# Remplit BUSY (nombre de traitements) et REASONS. Pas de $(…) : un sous-shell perdrait REASONS.
+REASONS=""; BUSY=0
+busy_check() {
+    local n1=0 n2=0 n
+    REASONS=""
+    if command -v jq >/dev/null; then
+        n1=$(proxmox-backup-manager task list --output-format json 2>/dev/null \
+             | jq '[.[] | select(.endtime == null)] | length' 2>/dev/null || echo 0)
+    fi
+    # Tâches actives : une ligne = un UPID seul tant que la tâche tourne
+    [ -r /var/log/proxmox-backup/tasks/active ] && \
+        n2=$(awk 'NF==1' /var/log/proxmox-backup/tasks/active | wc -l)
+    n=$(( n1 > n2 ? n1 : n2 ))
+    [ "$n" -gt 0 ] && REASONS="tasks"
+    if zpool status 2>/dev/null | grep -Eq '(scrub|resilver) in progress'; then
+        n=$((n + 1)); REASONS="${REASONS:+$REASONS,}zfs-scrub"
+    fi
+    BUSY=$n
+}
+
+poweroff_soon() {
+    systemctl stop pbs-idle-shutdown.timer 2>/dev/null
+    rm -f "$RUN/deferred_since" "$RUN/idle"
+    systemd-run --quiet --on-active=5 /usr/sbin/shutdown -h now >/dev/null 2>&1 \
+        || shutdown -h +1 >/dev/null 2>&1
+}
+
+case "$verb" in
+    off)
+        busy_check; n=$BUSY
+        if [ "$n" -gt 0 ]; then
+            [ -f "$RUN/deferred_since" ] || date +%s > "$RUN/deferred_since"
+            echo 0 > "$RUN/idle"
+            systemctl start pbs-idle-shutdown.timer
+            log off "result=deferred tasks=$n reasons=$REASONS"
+            echo "result=deferred tasks=$n reasons=$REASONS"
+        else
+            log off "result=shutdown"
+            echo "result=shutdown"
+            poweroff_soon
+        fi
+        ;;
+    check)
+        [ -f "$RUN/deferred_since" ] || { systemctl stop pbs-idle-shutdown.timer 2>/dev/null; exit 0; }
+        since=$(cat "$RUN/deferred_since"); now=$(date +%s)
+        if [ $((now - since)) -gt $((MAX_WAIT_H * 3600)) ]; then
+            log check "result=gave_up waited_h=$MAX_WAIT_H"
+            systemctl stop pbs-idle-shutdown.timer; rm -f "$RUN/deferred_since" "$RUN/idle"
+            exit 0
+        fi
+        busy_check; n=$BUSY
+        idle=$(cat "$RUN/idle" 2>/dev/null || echo 0)
+        if [ "$n" -gt 0 ]; then
+            echo 0 > "$RUN/idle"
+            log check "result=busy tasks=$n reasons=$REASONS"
+        else
+            idle=$((idle + 1)); echo "$idle" > "$RUN/idle"
+            if [ "$idle" -ge "$IDLE_NEEDED" ]; then
+                log check "result=shutdown waited_s=$((now - since))"
+                poweroff_soon
+            else
+                log check "result=idle count=$idle"
+            fi
+        fi
+        ;;
+    cancel)
+        systemctl stop pbs-idle-shutdown.timer 2>/dev/null
+        rm -f "$RUN/deferred_since" "$RUN/idle"
+        log cancel "result=cancelled"
+        echo "result=cancelled"
+        ;;
+    status)
+        busy_check; n=$BUSY
+        d=0; [ -f "$RUN/deferred_since" ] && d=1
+        echo "state=$([ "$n" -gt 0 ] && echo busy || echo idle) deferred=$d tasks=$n reasons=${REASONS:-none}"
+        ;;
+    *)
+        log rejected "verb=${verb:-empty}"
+        echo "result=rejected"; exit 2 ;;
+esac

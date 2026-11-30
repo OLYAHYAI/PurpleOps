@@ -31,12 +31,15 @@ class WolPanel(private val act: AppCompatActivity, root: View, private val ui: C
     private val keyLine: TextView = root.findViewById(R.id.wolKeyLine)
     private val keyToggle: TextView = root.findViewById(R.id.wolKeyToggle)
     private val ctx: Context get() = act.applicationContext
+    /** Ligne du compte `power` (extinction) : même clé, autre compte du Pi. */
+    private val powerLine: TextView = root.findViewById(R.id.wolPowerLine)
 
     init {
         root.findViewById<View>(R.id.wolPair).setOnClickListener { pair() }
         root.findViewById<View>(R.id.wolTest).setOnClickListener { test() }
         root.findViewById<View>(R.id.wolForget).setOnClickListener { forget() }
-        keyLine.setOnClickListener { copy(keyLine.text.toString()) }
+        keyLine.setOnClickListener { copy(keyLine.text.toString().substringAfter("\n")) }
+        powerLine.setOnClickListener { copy(powerLine.text.toString().substringAfter("\n")) }
         keyToggle.setOnClickListener { setKeyLineShown(keyLine.visibility != View.VISIBLE) }
         // Repli n8n : la clé n'est jamais réaffichée, seul son état l'est.
         val relayKey = root.findViewById<EditText>(R.id.cfgWolRelayKey)
@@ -64,10 +67,12 @@ class WolPanel(private val act: AppCompatActivity, root: View, private val ui: C
     private fun setKeyLineShown(shown: Boolean) {
         if (shown) {
             val ip = WolClient.phoneTailscaleIp() ?: "100.126.112.23"
-            keyLine.text = WolKey.authorizedKeysLine(ip)
+            keyLine.text = "Réveil · /home/wol/.ssh/authorized_keys\n" + WolKey.authorizedKeysLine(ip)
+            powerLine.text = "Extinction · /home/power/.ssh/authorized_keys\n" + WolKey.powerAuthorizedKeysLine(ip)
         }
         keyLine.visibility = if (shown) View.VISIBLE else View.GONE
-        keyToggle.text = if (shown) "Masquer la ligne authorized_keys" else "Afficher la ligne authorized_keys"
+        powerLine.visibility = keyLine.visibility
+        keyToggle.text = if (shown) "Masquer les lignes authorized_keys" else "Afficher les lignes authorized_keys"
     }
 
     private fun pair() {
@@ -85,8 +90,8 @@ class WolPanel(private val act: AppCompatActivity, root: View, private val ui: C
                     WolClient.pin(ctx, b64)
                     refresh()
                     setKeyLineShown(true) // nécessaire juste après l'appairage
-                    status.text = "Clé épinglée. Colle la ligne ci-dessous dans /home/wol/.ssh/authorized_keys (sur le Pi), puis TESTER. Toucher la ligne = copier."
-                    copy(keyLine.text.toString())
+                    status.text = "Clé épinglée. Colle la 1re ligne dans /home/wol/.ssh/authorized_keys (réveil) et la 2de dans /home/power/.ssh/authorized_keys (extinction), sur le Pi, puis TESTER. Toucher une ligne = la copier."
+                    copy(keyLine.text.toString().substringAfter("\n"))
                 }
                 .setNegativeButton("Refuser") { _, _ -> status.text = "Appairage annulé." }
                 .show()
@@ -114,7 +119,7 @@ class WolPanel(private val act: AppCompatActivity, root: View, private val ui: C
 
     private fun forget() {
         AlertDialog.Builder(act).setTitle("Oublier wol-pi ?")
-            .setMessage("Supprime la clé du téléphone et la clé d'hôte épinglée. Pense à retirer la ligne « purpleops-wake » sur le Pi.")
+            .setMessage("Supprime la clé du téléphone et la clé d'hôte épinglée. Pense à retirer les lignes « purpleops-wake » et « purpleops-power » sur le Pi.")
             .setPositiveButton("Oublier") { _, _ -> WolClient.unpair(ctx); refresh() }
             .setNegativeButton("Annuler", null).show()
     }

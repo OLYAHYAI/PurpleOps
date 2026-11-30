@@ -1,0 +1,155 @@
+<!--
+  Extinction pilotée — /var/ossec/etc/rules/power_rules.xml (manager, CT 410).
+  Plage 100740-100758 (100730-100738 = wids-ctl, déjà pris) ; 100317-100318 côté téléphone
+  (100315-100316 = salon SOC, déjà pris).
+  Les niveaux ≥ 10 partent vers n8n / soc-display : réservés à « tout éteindre », à
+  l'arrêt forcé d'un invité et à l'extinction de wol-pi (plus de réveil possible).
+-->
+<group name="power,audit,">
+
+  <!-- ===== wol-pi : orchestrateur (agent 034) ===== -->
+  <rule id="100740" level="0">
+    <decoded_as>wol-pi-power</decoded_as>
+    <program_name>^wol-pi-power$</program_name>
+    <description>wol-pi-power : extinction pilotee (base)</description>
+  </rule>
+
+  <rule id="100741" level="5">
+    <if_sid>100740</if_sid>
+    <action>^queued$</action>
+    <description>wol-pi : extinction de $(target) demandee par $(caller) (job $(power_job))</description>
+    <group>power_request,</group>
+  </rule>
+
+  <rule id="100742" level="12">
+    <if_sid>100741</if_sid>
+    <field name="target">^all$</field>
+    <description>wol-pi : extinction de TOUT le homelab demandee par $(caller) (job $(power_job))</description>
+    <group>power_all,</group>
+  </rule>
+
+  <rule id="100743" level="10">
+    <if_sid>100740</if_sid>
+    <action>^decide$</action>
+    <field name="result">^force$</field>
+    <description>wol-pi : arret FORCE des invites qui resistent, decide par $(caller) (job $(power_job))</description>
+    <group>power_force,</group>
+  </rule>
+
+  <rule id="100744" level="5">
+    <if_sid>100740</if_sid>
+    <action>^decide$|^cancel$</action>
+    <description>wol-pi : decision $(result) sur l'extinction (job $(power_job))</description>
+  </rule>
+
+  <rule id="100745" level="5">
+    <if_sid>100740</if_sid>
+    <action>^end$</action>
+    <field name="result">^done$</field>
+    <description>wol-pi : extinction de $(target) terminee (job $(power_job))</description>
+  </rule>
+
+  <rule id="100746" level="8">
+    <if_sid>100740</if_sid>
+    <action>^end$</action>
+    <field name="result">^failed$|^error$</field>
+    <description>wol-pi : extinction de $(target) en echec ou abandonnee, rien de force (job $(power_job))</description>
+  </rule>
+
+  <rule id="100747" level="8">
+    <if_sid>100740</if_sid>
+    <action>^rejected$</action>
+    <description>wol-pi : demande d'extinction REJETEE ($(verb)) de $(caller) : hors liste fermee</description>
+    <group>power_rejected,policy_violation,</group>
+  </rule>
+
+  <rule id="100748" level="10">
+    <if_sid>100740</if_sid>
+    <action>^pi_off$</action>
+    <description>wol-pi s'eteint (demande de $(caller)) : plus aucun reveil possible avant rallumage manuel</description>
+    <group>power_pi_off,</group>
+  </rule>
+
+  <!-- ===== Nœuds Proxmox (agents des nœuds) ===== -->
+  <rule id="100749" level="0">
+    <decoded_as>wol-pi-power</decoded_as>
+    <program_name>^node-power$</program_name>
+    <description>node-power : extinction d'un noeud (base)</description>
+  </rule>
+
+  <rule id="100750" level="3">
+    <if_sid>100749</if_sid>
+    <action>^guest_shutdown$</action>
+    <description>node-power : arret propre de l'invite $(guest_id) $(guest_name) sur $(node)</description>
+  </rule>
+
+  <rule id="100751" level="7">
+    <if_sid>100749</if_sid>
+    <action>^guest_resist$</action>
+    <description>node-power : l'invite $(guest_id) $(guest_name) ne s'arrete pas sur $(node), decision attendue</description>
+  </rule>
+
+  <rule id="100752" level="10">
+    <if_sid>100749</if_sid>
+    <action>^guest_force$</action>
+    <description>node-power : arret FORCE (stop) de l'invite $(guest_id) sur $(node)</description>
+    <group>power_force,</group>
+  </rule>
+
+  <rule id="100753" level="8">
+    <if_sid>100749</if_sid>
+    <action>^host$</action>
+    <field name="result">^scheduled$</field>
+    <description>node-power : extinction du noeud $(node) programmee dans 1 min (demande de $(caller))</description>
+    <group>power_host,</group>
+  </rule>
+
+  <rule id="100754" level="5">
+    <if_sid>100749</if_sid>
+    <action>^cancel$</action>
+    <description>node-power : extinction du noeud $(node) annulee</description>
+  </rule>
+
+  <rule id="100755" level="8">
+    <if_sid>100749</if_sid>
+    <action>^rejected$|^host$</action>
+    <field name="result">^rejected$|^refused$|^error$</field>
+    <description>node-power : commande refusee sur $(node) ($(result)) de $(caller)</description>
+    <group>power_rejected,</group>
+  </rule>
+
+  <!-- ===== PBS (agent 035) ===== -->
+  <rule id="100756" level="0">
+    <decoded_as>wol-pi-power</decoded_as>
+    <program_name>^pbs-power$</program_name>
+    <description>pbs-power : extinction de PBS (base)</description>
+  </rule>
+
+  <rule id="100757" level="5">
+    <if_sid>100756</if_sid>
+    <action>^off$|^check$|^cancel$</action>
+    <field name="result">^shutdown$|^deferred$|^cancelled$</field>
+    <description>pbs-power : extinction de PBS : $(result) (traitements en cours : $(tasks) $(reasons))</description>
+  </rule>
+
+  <rule id="100758" level="8">
+    <if_sid>100756</if_sid>
+    <field name="result">^gave_up$|^rejected$</field>
+    <description>pbs-power : $(result) (PBS occupe trop longtemps, ou commande hors liste)</description>
+  </rule>
+
+  <!-- ===== Téléphone (agent 027, purpleops-runs.log) — même parent que 100313 ===== -->
+  <rule id="100317" level="5">
+    <if_sid>100310</if_sid>
+    <field name="command" type="pcre2">^poweroff [a-z0-9-]+ result=\w+$</field>
+    <description>PurpleOps : demande d'extinction depuis le telephone ($(command))</description>
+    <group>power_request,android,purpleops,</group>
+  </rule>
+
+  <rule id="100318" level="8">
+    <if_sid>100317</if_sid>
+    <field name="command" type="pcre2">result=ssh_error$</field>
+    <description>PurpleOps : demande d'extinction en echec, wol-pi injoignable ou SSH refuse ($(command))</description>
+    <group>power_request,android,purpleops,</group>
+  </rule>
+</group>

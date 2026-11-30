@@ -67,6 +67,11 @@ object Cluster {
     val CLUSTER = NODES.filter { it.inCluster }
     fun proxmoxUrl(n: NodeDef) = "https://${n.ip}:${n.port}/"
 
+    /** wol-pi joignable ? (SSH sur son IP Tailscale, pair direct.) */
+    suspend fun probePi(host: String): Boolean = withContext(Dispatchers.IO) {
+        try { Socket().use { it.connect(InetSocketAddress(host, 22), 3000) }; true } catch (e: Exception) { false }
+    }
+
     /** Sonde directe : l'interface web répond-elle (8006 PVE, 8007 PBS) ? */
     suspend fun probe(nodes: List<NodeDef> = NODES): Map<String, Boolean> = coroutineScope {
         nodes.map { n ->

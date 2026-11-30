@@ -1,0 +1,139 @@
+#!/bin/bash
+# node-power — extinction propre d'un nœud Proxmox, appelée par wol-pi.
+#
+# Installé dans /usr/local/sbin/node-power (root:root 0755) sur CHAQUE nœud.
+# Appelé UNIQUEMENT par la clé de wol-pi, en commande imposée :
+#   restrict,from="10.10.10.220",command="/usr/local/sbin/node-power" ssh-ed25519 AAAA… wol-pi-power
+# (dans /etc/pve/priv/authorized_keys : fichier partagé par le cluster, une ligne suffit).
+#
+# Verbes (dernier mot de SSH_ORIGINAL_COMMAND, ou $1 en local) :
+#   guests        arrête les invités EN MARCHE un par un (pct/qm shutdown), ordre
+#                 inverse du démarrage (startup order= le plus élevé d'abord, sans
+#                 ordre = en premier, comme Proxmox). Aucun arrêt forcé.
+#                 Sortie : lignes key=value, dernière ligne result=ok | result=resist ids=…
+#   guests-force  arrête (pct/qm stop) les invités encore en marche. Seulement sur décision
+#                 explicite de l'utilisateur dans l'appli.
+#   host          programme `shutdown -h +1` (PAS « now ») : laisse 1 min pour programmer
+#                 les autres nœuds avant la perte de quorum, et permet d'annuler.
+#                 Refuse s'il reste un invité en marche.
+#   cancel        annule l'extinction programmée (shutdown -c).
+#   status        running=<n> quorate=<0|1>
+#
+# Audit : logger -t node-power (journald → agent Wazuh du nœud).
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+TAG=node-power
+NODE=$(hostname)
+GUEST_TIMEOUT=${GUEST_TIMEOUT:-120}   # délai d'arrêt propre par invité (s)
+
+raw=${SSH_ORIGINAL_COMMAND:-${1:-}}
+verb=${raw##* }                      # dernier mot
+verb=$(printf '%s' "$verb" | tr -cd 'a-z-')
+# Filtre AVANT la valeur par défaut (sinon « local » devient « ca »).
+caller=$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}' | tr -cd '0-9a-f.:')
+caller=${caller:-local}
+
+log() { logger -t "$TAG" "action=$1 node=$NODE caller=$caller ${2:-}"; }
+
+quorate() {
+    local q
+    q=$(pvecm status 2>/dev/null | awk -F': *' '/^Quorate:/{print $2}')
+    [ "$q" = "Yes" ] && echo 1 || echo 0
+}
+
+# « ordre type id » pour chaque invité en marche
+running_guests() {
+    local id o
+    for id in $(pct list 2>/dev/null | awk 'NR>1 && $2=="running"{print $1}'); do
+        o=$(pct config "$id" 2>/dev/null | sed -n 's/^startup:.*order=\([0-9]\+\).*/\1/p')
+        echo "${o:-999999} ct $id"
+    done
+    for id in $(qm list 2>/dev/null | awk 'NR>1 && $3=="running"{print $1}'); do
+        o=$(qm config "$id" 2>/dev/null | sed -n 's/^startup:.*order=\([0-9]\+\).*/\1/p')
+        echo "${o:-999999} vm $id"
+    done
+}
+
+guest_state() { # kind id
+    if [ "$1" = ct ]; then pct status "$2" 2>/dev/null | awk '{print $2}'
+    else qm status "$2" 2>/dev/null | awk '{print $2}'; fi
+}
+
+guest_name() {
+    local n
+    if [ "$1" = ct ]; then n=$(pct config "$2" 2>/dev/null | sed -n 's/^hostname: //p')
+    else n=$(qm config "$2" 2>/dev/null | sed -n 's/^name: //p'); fi
+    printf '%s' "${n:-?}" | tr -cd 'A-Za-z0-9._-'
+}
+
+do_guests() {
+    local -a list resist=()
+    mapfile -t list < <(running_guests | sort -k1,1nr -k3,3nr)
+    local total=${#list[@]} i=0 o kind id name st
+    echo "total=$total quorate=$(quorate)"
+    log guests "step=start total=$total"
+    for line in "${list[@]}"; do
+        read -r o kind id <<<"$line"
+        i=$((i + 1))
+        name=$(guest_name "$kind" "$id")
+        echo "progress=$i/$total kind=$kind id=$id name=$name"
+        log guest_shutdown "kind=$kind id=$id name=$name order=$o"
+        if [ "$kind" = ct ]; then
+            timeout $((GUEST_TIMEOUT + 30)) pct shutdown "$id" --timeout "$GUEST_TIMEOUT" >/dev/null 2>&1
+        else
+            timeout $((GUEST_TIMEOUT + 30)) qm shutdown "$id" --timeout "$GUEST_TIMEOUT" >/dev/null 2>&1
+        fi
+        st=$(guest_state "$kind" "$id")
+        if [ "$st" = stopped ]; then
+            echo "stopped=$id"
+        else
+            echo "resist=$id name=$name"
+            log guest_resist "kind=$kind id=$id name=$name state=${st:-?}"
+            resist+=("$id")
+        fi
+    done
+    if [ ${#resist[@]} -gt 0 ]; then
+        log guests "step=end result=resist ids=$(IFS=,; echo "${resist[*]}")"
+        echo "result=resist ids=$(IFS=,; echo "${resist[*]}")"
+        exit 3
+    fi
+    log guests "step=end result=ok"
+    echo "result=ok"
+}
+
+do_force() {
+    local o kind id
+    while read -r o kind id; do
+        [ -z "$id" ] && continue
+        log guest_force "kind=$kind id=$id"
+        if [ "$kind" = ct ]; then pct stop "$id" >/dev/null 2>&1; else qm stop "$id" >/dev/null 2>&1; fi
+        echo "forced=$id state=$(guest_state "$kind" "$id")"
+    done < <(running_guests)
+    local left
+    left=$(running_guests | wc -l)
+    [ "$left" -eq 0 ] && echo "result=ok" || { echo "result=resist left=$left"; exit 3; }
+}
+
+case "$verb" in
+    guests) do_guests ;;
+    guests-force) do_force ;;
+    host)
+        left=$(running_guests | wc -l)
+        if [ "$left" -gt 0 ]; then
+            log host "result=refused guests=$left"
+            echo "result=refused guests=$left"; exit 4
+        fi
+        log host "result=scheduled delay=+1"
+        shutdown -h +1 "PurpleOps : extinction demandee via wol-pi" >/dev/null 2>&1 \
+            && echo "result=scheduled" || { echo "result=error"; exit 1; }
+        ;;
+    cancel)
+        shutdown -c >/dev/null 2>&1
+        log cancel "result=cancelled"
+        echo "result=cancelled"
+        ;;
+    status) echo "running=$(running_guests | wc -l) quorate=$(quorate)" ;;
+    *)
+        log rejected "verb=${verb:-empty}"
+        echo "result=rejected"; exit 2 ;;
+esac

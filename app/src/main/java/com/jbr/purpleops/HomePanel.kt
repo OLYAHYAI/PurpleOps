@@ -60,6 +60,10 @@ class HomePanel(
     private var probe: Map<String, Boolean> = emptyMap()
     private var metricsErr: String? = null
     private val wakeStatus = mutableMapOf<String, String>()   // cible -> texte d'état du réveil
+    private var powerJob: PowerClient.Job? = null              // extinction suivie (orchestrée par wol-pi)
+    private var powerErr: String? = null
+    private var powerPolling = false
+    private var piUp: Boolean? = null                          // wol-pi joignable (SSH tailnet)
     private var agentsOpen = false
     private var loading = false
     private val handler = Handler(Looper.getMainLooper())
@@ -91,6 +95,8 @@ class HomePanel(
                 // /metrics.json ne couvre que le cluster : PBS (hors cluster) est sondé directement.
                 probe = Cluster.probe(Cluster.NODES.filter { !it.inCluster })
             }
+            piUp = Cluster.probePi(WolClient.host(act.applicationContext))
+            resumePowerJob()
             loading = false
             render()
         }
@@ -181,28 +187,94 @@ class HomePanel(
             head.addView(if (up == true) n.dot(cOk, 8) else n.dot(n.faint, 8, hollow = true))
             head.addView(n.monoText(nd.pveName, 14f, if (up == true) cText else n.soft, bold = true).apply { setPadding(n.dp(8), 0, n.dp(8), 0) })
             head.addView(n.ellipsize(n.text(nd.role, 11.5f, cMuted)).apply { layoutParams = n.weight() })
-            if (up == true) head.addView(n.button(if (nd.inCluster) "Proxmox ↗" else "PBS ↗", Neon.Kind.SECONDARY) { openUrl(Cluster.proxmoxUrl(nd)) }.apply { minHeight = n.dp(34); textSize = 12f; setPadding(n.dp(12), n.dp(4), n.dp(12), n.dp(4)) })
+            if (up == true) {
+                head.addView(small(n.button(if (nd.inCluster) "Proxmox ↗" else "PBS ↗", Neon.Kind.SECONDARY) { openUrl(Cluster.proxmoxUrl(nd)) }))
+                head.addView(small(n.button("⏻", Neon.Kind.OUTLINE_DANGER) { confirmOff(nd.target) }).apply {
+                    contentDescription = "Éteindre ${nd.pveName}"
+                    layoutParams = n.lp().apply { width = -2; marginStart = n.dp(6) }
+                })
+            }
             else head.addView(n.button("⏻ Allumer", Neon.Kind.SECONDARY) { confirmWake(listOf(nd)) }.apply { minHeight = n.dp(34); textSize = 12f; setPadding(n.dp(12), n.dp(4), n.dp(12), n.dp(4)) })
             box.addView(head)
             if (mn != null && mn.online) {
                 box.addView(barRow("CPU", mn.cpu, "${(mn.cpu * 100).toInt()} %", if (mn.cpu > 0.8) cWarn else cNeon))
                 box.addView(barRow("RAM", if (mn.maxmem > 0) mn.mem.toDouble() / mn.maxmem else 0.0, "${gib(mn.mem)}/${gib(mn.maxmem)} Go", cInfo))
             }
-            val status = wakeStatus[nd.target] ?: when {
+            val pst = powerJob?.takeIf { !it.terminal || powerPolling }?.nodes?.get(nd.target)
+            val status = pst ?: wakeStatus[nd.target] ?: when {
                 mn != null && mn.online -> "${upt(mn.uptime)} · ${mn.guestsRunning}/${mn.guestsTotal} invités"
                 !nd.inCluster && up == true -> "Proxmox Backup Server · :${nd.port}"
                 up == true -> "en ligne"
                 up == false -> (if (nd.inCluster) "éteint" else "en veille") + " · réveil via wol-pi (${nd.via})"
                 else -> "…"
             }
-            box.addView(n.monoText(status, 11f, if (wakeStatus[nd.target] != null) cInfo else cMuted).apply { setPadding(0, n.dp(8), 0, 0) })
+            box.addView(n.monoText(status, 11f, when {
+                pst != null -> cWarn
+                wakeStatus[nd.target] != null -> cInfo
+                else -> cMuted
+            }).apply { setPadding(0, n.dp(8), 0, 0) })
             content.addView(box)
         }
         if (anyNotUp) content.addView(n.button("⏻ Tout allumer", Neon.Kind.PRIMARY) { confirmWake(Cluster.CLUSTER) }.apply {
             layoutParams = n.lp().apply { topMargin = n.dp(2); bottomMargin = n.dp(4) }; minHeight = n.dp(46)
         })
-        content.addView(note("Allumer : wol-pi, sinon repli n8n / API Proxmox (audit Wazuh) · Éteindre : interface Proxmox du nœud (↗)."))
+        powerBlock(anyUp = Cluster.CLUSTER.any { nd ->
+            (m?.nodes?.firstOrNull { it.name.equals(nd.pveName, true) }?.online ?: probe[nd.target]) == true
+        })
+        content.addView(note("Allumer : wol-pi, sinon repli n8n / API Proxmox · Éteindre ⏻ : wol-pi arrête les invités un par un puis le nœud (shutdown +1). Tout est audité dans Wazuh."))
     }
+
+    /** Suivi de l'extinction en cours, « Tout éteindre » et carte wol-pi. */
+    private fun powerBlock(anyUp: Boolean) {
+        val j = powerJob
+        if (j != null && (!j.terminal || powerPolling)) {
+            val box = n.card(R.drawable.card, 14, 12)
+            val head = n.row()
+            head.addView(n.dot(if (j.state == "blocked") cCrit else if (j.terminal) cOk else cWarn, 8))
+            head.addView(n.monoText("EXTINCTION · ${if (j.target == "all") "TOUT" else j.target.uppercase()}", 12.5f, cText, bold = true)
+                .apply { setPadding(n.dp(8), 0, 0, 0); layoutParams = n.weight() })
+            if (!j.terminal) head.addView(small(n.button("Annuler", Neon.Kind.GHOST) { decide(j, "abort") }))
+            box.addView(head)
+            box.addView(n.monoText(stateText(j), 11.5f, if (j.state == "blocked") cCrit else cMuted).apply { setPadding(0, n.dp(6), 0, 0) })
+            if (j.state == "blocked") {
+                box.addView(n.text("Les invités ${j.blockedIds} de ${j.blockedNode} ne s'arrêtent pas proprement. Rien n'est forcé sans ton accord (attente max. 15 min, puis abandon).", 11.5f, n.soft).apply { setPadding(0, n.dp(6), 0, n.dp(6)) })
+                val r = n.row()
+                r.addView(n.button("Forcer l'arrêt", Neon.Kind.OUTLINE_DANGER) { confirmForce(j) }.apply { layoutParams = n.weight().apply { marginEnd = n.dp(6) } })
+                r.addView(n.button("Réessayer", Neon.Kind.SECONDARY) { decide(j, "wait") }.apply { layoutParams = n.weight() })
+                box.addView(r)
+            }
+            content.addView(box)
+        }
+        powerErr?.let { content.addView(note("Extinction : $it").apply { setTextColor(cCrit) }) }
+        if (anyUp && (j == null || j.terminal)) content.addView(n.button("⏻ Tout éteindre", Neon.Kind.OUTLINE_DANGER) { confirmOff("all") }.apply {
+            layoutParams = n.lp().apply { topMargin = n.dp(2); bottomMargin = n.dp(4) }; minHeight = n.dp(46)
+        })
+        // wol-pi : contrôleur d'énergie, ne peut pas se réveiller lui-même.
+        val box = n.card(if (piUp == true) R.drawable.card else R.drawable.card_off, 14, 10)
+        val head = n.row()
+        head.addView(if (piUp == true) n.dot(cOk, 8) else n.dot(n.faint, 8, hollow = true))
+        head.addView(n.monoText("wol-pi", 14f, if (piUp == true) cText else n.soft, bold = true).apply { setPadding(n.dp(8), 0, n.dp(8), 0) })
+        head.addView(n.ellipsize(n.text("Raspberry Pi · contrôleur d'énergie", 11.5f, cMuted)).apply { layoutParams = n.weight() })
+        if (piUp == true) head.addView(small(n.button("⏻", Neon.Kind.OUTLINE_DANGER) { confirmPiOff() }).apply { contentDescription = "Éteindre wol-pi" })
+        box.addView(head)
+        box.addView(n.monoText(when (piUp) {
+            true -> "joignable · ${WolClient.host(act.applicationContext)}"
+            false -> "injoignable : réveil et extinction impossibles (rallumer le Pi à la main)"
+            null -> "…"
+        }, 11f, if (piUp == false) cWarn else cMuted).apply { setPadding(0, n.dp(6), 0, 0) })
+        content.addView(box)
+    }
+
+    private fun stateText(j: PowerClient.Job) = when (j.state) {
+        "queued", "running" -> j.step.ifBlank { "en cours…" }
+        "blocked" -> "BLOQUÉ · décision attendue"
+        "done" -> "terminé ✓"
+        "cancelled" -> "annulé · ${j.step}"
+        "failed" -> "arrêté · ${j.step} (rien n'a été forcé)"
+        else -> j.state
+    } + " · job ${j.id.takeLast(11)}"
+
+    private fun small(v: TextView) = v.apply { minHeight = n.dp(34); textSize = 12f; setPadding(n.dp(12), n.dp(4), n.dp(12), n.dp(4)) }
 
     private fun soar(m: Metrics) {
         if (m.chain.isEmpty()) return
@@ -392,6 +464,120 @@ class HomePanel(
             for (n in sent) wakeStatus[n.target] = "pas de réponse après 3 min : vérifier alimentation / BIOS"
             render()
             handler.postDelayed({ wakeStatus.clear(); refresh() }, 60_000)
+        }
+    }
+
+    // ------------------------------------------------------------ extinction (wol-pi orchestre)
+
+    private fun offNeedsPower(): Boolean {
+        if (WolClient.isPaired(act.applicationContext)) return true
+        ConfirmSheet(act, "Extinction non configurée", "Ouvrir les Réglages")
+            .kicker("EXTINCTION").tone(ConfirmSheet.Tone.ACCENT)
+            .message("Appaire le téléphone avec wol-pi, puis colle la ligne « purpleops-power » dans /home/power/.ssh/authorized_keys : Réglages › wol-pi.")
+            .show { openTab(R.id.nav_settings) }
+        return false
+    }
+
+    /** Mot à saisir pour les extinctions qui coupent le SOC ou tout le homelab. */
+    private fun typed(v: Map<String, String>) =
+        v["confirm"].orEmpty().uppercase().replace('É', 'E') == "ETEINDRE"
+
+    private fun confirmOff(target: String) {
+        if (!offNeedsPower()) return
+        val nd = Cluster.NODES.firstOrNull { it.target == target }
+        val name = nd?.pveName ?: "tout le homelab"
+        val sheet = ConfirmSheet(act, if (target == "all") "Tout éteindre ?" else "Éteindre $name ?", "⏻ Éteindre")
+            .kicker("EXTINCTION · ORCHESTRÉE PAR WOL-PI · AUDITÉE")
+        when (target) {
+            "pbs" -> sheet.message("wol-pi vérifie qu'aucun traitement ne tourne sur PBS (sauvegarde, restauration, GC, prune, verify, sync, scrub ZFS). Inactif : extinction immédiate. Occupé : PBS vérifie lui-même chaque minute et s'éteint après 2 min d'inactivité (abandon après 12 h).")
+            "all" -> sheet.message("1. PBS (s'il est inactif, sinon dès la fin de ses tâches).\n2. Invités de proxmox et pve, un par un (pct/qm shutdown, ordre inverse du démarrage).\n3. Invités de F4BLOX, Wazuh en dernier.\n4. shutdown +1 sur les 3 nœuds à quelques secondes d'écart : 1 min pour annuler.\nwol-pi reste allumé pour pouvoir tout rallumer.")
+                .warn("Coupe le SOC (Wazuh, n8n, Paperclip), Pi-hole et le subnet router Tailscale. Le téléphone garde la main via wol-pi. Aucun invité n'est forcé sans ton accord.")
+                .field("confirm", "Tape ÉTEINDRE pour confirmer", "ÉTEINDRE")
+            else -> {
+                sheet.message("wol-pi arrête proprement chaque invité en marche de $name, un par un (pct/qm shutdown, ordre inverse du démarrage), puis programme shutdown +1 du nœud (1 min pour annuler). Si un invité résiste, tu choisis : forcer, réessayer ou annuler.")
+                if (target == "f4blox") sheet.warn("F4BLOX porte le SOC : Wazuh, n8n, Paperclip, Pi-hole, et le subnet router Tailscale (accès LAN du PC).")
+                    .field("confirm", "Tape ÉTEINDRE pour confirmer", "ÉTEINDRE")
+            }
+        }
+        sheet.show { v ->
+            if ((target == "all" || target == "f4blox") && !typed(v)) { powerErr = "confirmation incorrecte, rien n'a été envoyé"; render(); return@show }
+            startOff(target)
+        }
+    }
+
+    private fun startOff(target: String) {
+        val ctx = act.applicationContext
+        powerErr = null
+        ui.launch {
+            PowerClient.start(ctx, target).fold(
+                { id -> powerJob = PowerClient.Job(id, target, "queued", "demande acceptée par wol-pi", emptyMap(), null, null); render(); pollPower(id) },
+                { e -> powerErr = e.message; render() })
+        }
+    }
+
+    private fun confirmForce(j: PowerClient.Job) {
+        ConfirmSheet(act, "Forcer l'arrêt de ${j.blockedIds} ?", "Forcer (stop)")
+            .kicker("ARRÊT FORCÉ · AUDITÉ (NIVEAU 10)")
+            .message("pct/qm stop sur les invités encore en marche de ${j.blockedNode} : équivalent d'une coupure de courant pour eux (écritures en cours perdues). La séquence reprend ensuite.")
+            .show { decide(j, "force") }
+    }
+
+    private fun decide(j: PowerClient.Job, d: String) {
+        ui.launch {
+            PowerClient.decide(act.applicationContext, j.id, d).onFailure { powerErr = it.message }
+            render()
+            if (!powerPolling) pollPower(j.id)
+        }
+    }
+
+    private fun confirmPiOff() {
+        if (!offNeedsPower()) return
+        ConfirmSheet(act, "Éteindre wol-pi ?", "⏻ Éteindre le Pi")
+            .kicker("CONTRÔLEUR D'ÉNERGIE")
+            .message("sudo shutdown now sur le Raspberry Pi. Refusé par le Pi si une extinction est en cours.")
+            .warn("Après ça, AUCUN réveil n'est possible (Wake-on-LAN, extinction pilotée, capteur WIDS) tant que le Pi n'est pas rallumé à la main (débrancher / rebrancher).")
+            .field("confirm", "Tape ÉTEINDRE pour confirmer", "ÉTEINDRE")
+            .show { v ->
+                if (!typed(v)) { powerErr = "confirmation incorrecte, rien n'a été envoyé"; render(); return@show }
+                ui.launch {
+                    PowerClient.piOff(act.applicationContext).fold(
+                        { powerErr = null; piUp = false },
+                        { powerErr = "wol-pi : ${it.message}" })
+                    render()
+                }
+            }
+    }
+
+    /** Reprend le suivi d'un job lancé avant (appli tuée, écran quitté). */
+    private suspend fun resumePowerJob() {
+        if (powerPolling || piUp != true) return
+        val id = PowerClient.savedJob(act.applicationContext) ?: return
+        val j = runCatching { PowerClient.job(act.applicationContext, id) }.getOrNull()
+        if (j == null || j.terminal) { if (j?.terminal == true) PowerClient.forget(act.applicationContext); return }
+        powerJob = j
+        ui.launch { pollPower(id) }
+    }
+
+    /** Suit le job toutes les 4 s jusqu'à son terme ; affiche le résultat 2 min. */
+    private suspend fun pollPower(id: String) {
+        if (powerPolling) return
+        powerPolling = true
+        var errors = 0
+        try {
+            while (true) {
+                val j = runCatching { PowerClient.job(act.applicationContext, id) }
+                    .onFailure { errors++; powerErr = "suivi interrompu (${it.message}) : la séquence continue sur wol-pi" }
+                    .getOrNull()
+                if (j != null) { errors = 0; powerErr = null; powerJob = j }
+                render()
+                if (j?.terminal == true || errors >= 8) break
+                delay(4_000)
+            }
+            PowerClient.forget(act.applicationContext)
+            delay(120_000)
+        } finally {
+            powerPolling = false
+            refresh()
         }
     }
 

@@ -1,0 +1,6 @@
+[Unit]
+Description=PurpleOps : extinction de PBS quand plus aucun traitement ne tourne (une verification)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pbs-power check

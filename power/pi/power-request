@@ -1,0 +1,50 @@
+#!/bin/bash
+# power-request — commande imposée du compte `power` sur wol-pi (extinction).
+#
+# /home/power/.ssh/authorized_keys :
+#   restrict,from="100.126.112.23",command="/usr/local/bin/power-request" ecdsa-sha2-nistp256 AAAA… purpleops-power
+#
+# Valide la demande (liste fermée), journalise, puis délègue à
+# `sudo -n /usr/local/sbin/power-node`, qui revalide tout.
+#
+#   off <f4blox|pve|proxmox|pbs>   éteint une machine           → job=<id> | error=busy job=<id>
+#   off-all                        éteint le cluster (+ PBS)    → job=<id>
+#   job <id> | last                avancement (JSON, une ligne)
+#   decide <id> force|wait|abort   réponse à un job bloqué (invités qui résistent)
+#   cancel <id>                    annule (y compris dans la minute du `shutdown +1`)
+#   pi-off                         éteint wol-pi lui-même (refusé si un job tourne)
+#   status                         machines joignables (JSON)
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Filtre AVANT la valeur par défaut (sinon « local » devient « ca »).
+caller=$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}' | tr -cd '0-9a-f.:')
+caller=${caller:-local}
+
+# Le nœud SSH de n8n préfixe `cd / &&` : on ne garde que ce qui suit le dernier `&&`.
+req=${SSH_ORIGINAL_COMMAND:-$*}
+req=${req##*&&}
+req=$(printf '%s' "$req" | tr -cd 'a-z0-9 -' | tr -s ' ')
+read -r verb a1 a2 _ <<<"$req"
+verb=${verb:-}; a1=${a1:-}; a2=${a2:-}
+
+log() { logger -t wol-pi-power "action=request verb=${verb:-empty} target=${1:-none} caller=$caller"; }
+idok() { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$ ]]; }
+run() { exec sudo -n /usr/local/sbin/power-node "$@"; }
+
+case "$verb" in
+    off)
+        case "$a1" in f4blox|pve|proxmox|pbs) log "$a1"; run start "$a1" "$caller" ;;
+            *) log invalid; logger -t wol-pi-power "action=rejected verb=off target=invalid caller=$caller"; echo "error=rejected"; exit 2 ;;
+        esac ;;
+    off-all) log all; run start all "$caller" ;;
+    job) idok "$a1" && run job "$a1" ;;
+    last) run last ;;
+    decide)
+        idok "$a1" && case "$a2" in force|wait|abort) log "$a2"; run decide "$a1" "$a2" "$caller" ;; esac ;;
+    cancel) idok "$a1" && { log cancel; run decide "$a1" abort "$caller"; } ;;
+    pi-off) log wol-pi; run pi-off "$caller" ;;
+    status) run status ;;
+esac
+logger -t wol-pi-power "action=rejected verb=${verb:-empty} target=invalid caller=$caller"
+echo "error=rejected"
+exit 2

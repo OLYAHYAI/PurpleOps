@@ -1,0 +1,397 @@
+#!/usr/bin/python3
+"""power-node — orchestrateur d'extinction du homelab, sur wol-pi (root).
+
+Appelé par `power-request` (via sudo) ; la séquence elle-même tourne dans une
+unité systemd transitoire (`wolpi-power-<id>`) : elle survit à la coupure du
+téléphone, et un seul job tourne à la fois.
+
+Règles (validées par l'utilisateur, 30/11) :
+- nœud Proxmox : `node-power guests` (pct/qm shutdown un par un, ordre inverse du
+  démarrage), puis `node-power host` = `shutdown -h +1` (pas « now ») ;
+- « tout éteindre » : invités de proxmox et pve en parallèle, puis ceux de F4BLOX
+  (SOC en dernier), puis `host` envoyé aux 3 nœuds à quelques secondes d'intervalle :
+  la minute de délai laisse le temps de programmer tous les nœuds avant la perte du
+  quorum ; annulable pendant cette minute ;
+- PBS : `pbs-power off` (éteint s'il est inactif, sinon attend la fin des tâches,
+  vérification chaque minute, sur PBS lui-même) ;
+- jamais d'arrêt forcé d'un invité sans décision explicite (`decide <id> force`).
+
+Le Pi joint les machines par le LAN (wlan0), en SSH avec SA clé
+(/etc/wol-pi/power_ed25519) et des clés d'hôte épinglées
+(/etc/wol-pi/power_known_hosts). Audit : journald `wol-pi-power` → agent 034.
+"""
+import json, os, re, secrets, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
+
+NODES = {"proxmox": "10.10.10.242", "pve": "10.10.10.232", "f4blox": "10.10.10.252"}
+PBS_IP = "10.10.10.222"
+PORTS = {"proxmox": 8006, "pve": 8006, "f4blox": 8006, "pbs": 8007}
+IPS = dict(NODES, pbs=PBS_IP)
+TARGETS = ("f4blox", "pve", "proxmox", "pbs", "all")
+STATE = "/run/wol-pi-power"
+KEY = "/etc/wol-pi/power_ed25519"
+KNOWN = "/etc/wol-pi/power_known_hosts"
+TG_ENV = "/etc/wol-pi/power-telegram.env"     # optionnel : BOT_TOKEN=… CHAT_ID=…
+DECIDE_WAIT_S = 15 * 60                        # job bloqué : attente max d'une décision
+ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
+IP_RE = re.compile(r"^[0-9a-f.:]{2,45}$|^local$")
+TERMINAL = ("done", "failed", "cancelled")
+
+
+# ------------------------------------------------------------------ utilitaires
+
+def log(**kv):
+    msg = " ".join(f"{k}={str(v).replace(' ', '_')}" for k, v in kv.items())
+    subprocess.run(["logger", "-t", "wol-pi-power", msg], check=False)
+
+
+def telegram(text):
+    try:
+        env = dict(l.strip().split("=", 1) for l in open(TG_ENV) if "=" in l and not l.startswith("#"))
+        data = urllib.parse.urlencode({"chat_id": env["CHAT_ID"], "text": text}).encode()
+        urllib.request.urlopen(f"https://api.telegram.org/bot{env['BOT_TOKEN']}/sendMessage", data, timeout=10)
+    except Exception:
+        pass  # notification de confort : jamais bloquante
+
+
+def path(jid, ext="json"):
+    return os.path.join(STATE, f"{jid}.{ext}")
+
+
+def save(job):
+    job["updated"] = int(time.time())
+    tmp = path(job["id"], "tmp")
+    with open(tmp, "w") as f:
+        json.dump(job, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path(job["id"]))
+
+
+def load(jid):
+    try:
+        with open(path(jid)) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def unit_active(jid):
+    r = subprocess.run(["systemctl", "is-active", "--quiet", f"wolpi-power-{jid}"], check=False)
+    return r.returncode == 0
+
+
+def running_job():
+    """Job non terminé dont l'unité tourne encore (le verrou)."""
+    if not os.path.isdir(STATE):
+        return None
+    for f in sorted(os.listdir(STATE), reverse=True):
+        if f.endswith(".json"):
+            j = load(f[:-5])
+            if j and j.get("state") not in TERMINAL and unit_active(j["id"]):
+                return j
+    return None
+
+
+def reachable(target, timeout=2.0):
+    try:
+        with socket.create_connection((IPS[target], PORTS[target]), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ssh(target, verb, on_line=None, timeout=1800):
+    """Exécute la commande imposée sur la machine ; renvoie (code, dernière ligne result=…)."""
+    cmd = ["ssh", "-i", KEY, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={KNOWN}",
+           "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+           "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+           f"root@{IPS[target]}", verb]
+    result = ""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        t0 = time.time()
+        for line in p.stdout:
+            line = line.strip()
+            if line.startswith("result="):
+                result = line
+            if on_line:
+                on_line(line)
+            if time.time() - t0 > timeout:
+                p.kill()
+                break
+        code = p.wait(timeout=30)
+    except Exception as e:
+        return 255, f"result=ssh_error {type(e).__name__}"
+    if not result:
+        result = "result=ssh_error" if code == 255 else f"result=error code={code}"
+    return code, result
+
+
+# ------------------------------------------------------------------ job
+
+class Job:
+    def __init__(self, data):
+        self.d = data
+        self.lock = threading.Lock()
+
+    def node(self, name, text):
+        with self.lock:
+            self.d["nodes"][name] = text
+            save(self.d)
+
+    def set(self, **kv):
+        with self.lock:
+            self.d.update(kv)
+            save(self.d)
+
+    def decision(self):
+        """Lit puis consomme une décision (force|wait|abort)."""
+        p = path(self.d["id"], "decide")
+        try:
+            d = open(p).read().strip()
+            os.unlink(p)
+            return d
+        except FileNotFoundError:
+            return None
+
+    def aborted(self):
+        return os.path.exists(path(self.d["id"], "abort"))
+
+    def log(self, **kv):
+        log(job=self.d["id"], target=self.d["target"], caller=self.d["caller"], **kv)
+
+
+def guests_phase(job, node):
+    """Arrête les invités d'un nœud ; gère le blocage (invités qui résistent). True si OK."""
+    if not reachable(node):
+        job.node(node, "déjà éteint")
+        job.log(action="node_skip", node=node, result="unreachable")
+        return True
+    verb = "guests"
+    while True:
+        if job.aborted():
+            return False
+        job.node(node, "arrêt des invités…")
+
+        def on_line(l, node=node):
+            m = re.match(r"progress=(\d+)/(\d+) kind=(\w+) id=(\d+) name=(\S+)", l)
+            if m:
+                job.node(node, f"invités {m[1]}/{m[2]} : arrêt de {m[4]} {m[5]}")
+            elif l.startswith("total=0"):
+                job.node(node, "aucun invité en marche")
+
+        code, res = ssh(node, verb, on_line)
+        job.log(action="guests", node=node, result=res.split()[0].split("=")[1])
+        if res.startswith("result=ok"):
+            job.node(node, "invités arrêtés ✓")
+            return True
+        if not res.startswith("result=resist"):
+            job.node(node, f"échec : {res}")
+            return False
+        ids = res.split("ids=")[-1] if "ids=" in res else "?"
+        job.node(node, f"invités qui résistent : {ids}")
+        with job.lock:
+            job.d["blocked"] = {"node": node, "ids": ids}
+            job.d["state"] = "blocked"
+            save(job.d)
+        telegram(f"⏻ Extinction {node} bloquée : invités {ids} ne s'arrêtent pas. Décision attendue dans PurpleOps (forcer / attendre / annuler).")
+        t0, d = time.time(), None
+        while time.time() - t0 < DECIDE_WAIT_S and not d:
+            if job.aborted():
+                d = "abort"
+                break
+            time.sleep(3)
+            d = job.decision()
+        job.set(state="running", blocked=None)
+        job.log(action="decision", node=node, result=d or "timeout")
+        if d == "force":
+            verb = "guests-force"
+        elif d == "wait":
+            verb = "guests"
+        else:  # abort ou pas de décision : on n'éteint rien de force
+            return False
+
+
+def host_phase(job, nodes):
+    """`shutdown -h +1` sur chaque nœud, à quelques secondes d'intervalle."""
+    scheduled = []
+    for n in nodes:
+        if not reachable(n):
+            continue
+        code, res = ssh(n, "host", timeout=60)
+        job.log(action="host", node=n, result=res.split()[0].split("=")[1])
+        if res.startswith("result=scheduled"):
+            scheduled.append(n)
+            job.node(n, "extinction dans 1 min (annulable)")
+        else:
+            job.node(n, f"extinction refusée : {res}")
+    return scheduled
+
+
+def wait_off(job, targets, limit=300):
+    t0 = time.time()
+    left = set(targets)
+    while left and time.time() - t0 < limit:
+        time.sleep(10)
+        for t in list(left):
+            if not reachable(t):
+                left.discard(t)
+                job.node(t, "éteint ✓")
+                job.log(action="off", node=t, result="off")
+    for t in left:
+        job.node(t, "toujours joignable après 5 min")
+        job.log(action="off", node=t, result="still_up")
+    return not left
+
+
+def do_pbs(job):
+    if not reachable("pbs"):
+        job.node("pbs", "déjà éteint")
+        return True, False
+    job.node("pbs", "vérification des tâches PBS…")
+    code, res = ssh("pbs", "off", timeout=60)
+    job.log(action="pbs_off", node="pbs", result=res.split()[0].split("=")[1])
+    if res.startswith("result=shutdown"):
+        job.node("pbs", "inactif : extinction…")
+        return True, True
+    if res.startswith("result=deferred"):
+        m = re.search(r"tasks=(\d+) reasons=(\S+)", res)
+        job.node("pbs", f"occupé ({m[1] if m else '?'} traitement(s) : {m[2] if m else '?'}) : "
+                        "extinction auto dès la fin (vérif. chaque minute)")
+        return True, False
+    job.node("pbs", f"échec : {res}")
+    return False, False
+
+
+def run(target, jid):
+    job = Job(load(jid))
+    job.set(state="running", step="démarrage")
+    job.log(action="start")
+    ok, to_watch = True, []
+    try:
+        if target == "pbs":
+            ok, off = do_pbs(job)
+            to_watch = ["pbs"] if off else []
+        else:
+            cluster = ["proxmox", "pve", "f4blox"] if target == "all" else [target]
+            if target == "all":
+                job.set(step="PBS, puis invités de proxmox et pve")
+                okp, offp = do_pbs(job)
+                if offp:
+                    to_watch.append("pbs")
+                res = {}
+                ths = [threading.Thread(target=lambda n=n: res.__setitem__(n, guests_phase(job, n)))
+                       for n in ("proxmox", "pve")]
+                for t in ths: t.start()
+                for t in ths: t.join()
+                ok = all(res.values())
+                if ok:
+                    job.set(step="invités de F4BLOX (SOC en dernier)")
+                    ok = guests_phase(job, "f4blox")
+            else:
+                job.set(step=f"invités de {target}")
+                ok = guests_phase(job, target)
+            if ok and not job.aborted():
+                job.set(step="shutdown +1 des nœuds")
+                sched = host_phase(job, cluster)
+                # Minute d'annulation : le nœud s'éteint à +1 min.
+                for _ in range(55):
+                    if job.aborted():
+                        for n in sched:
+                            ssh(n, "cancel", timeout=30)
+                            job.node(n, "extinction annulée")
+                        job.log(action="cancel", result="host_cancelled")
+                        job.set(state="cancelled", step="annulé pendant la minute de délai")
+                        return
+                    time.sleep(1)
+                to_watch += sched
+                ok = bool(sched) or not any(reachable(n) for n in cluster)
+        if job.aborted():
+            job.set(state="cancelled", step="annulé")
+            job.log(action="end", result="cancelled")
+            telegram(f"⏻ Extinction {target} annulée.")
+            return
+        if not ok:
+            job.set(state="failed", step="arrêté : voir le détail par machine")
+            job.log(action="end", result="failed")
+            telegram(f"⏻ Extinction {target} : échec ou abandon, rien n'a été forcé.")
+            return
+        job.set(step="vérification de l'extinction")
+        wait_off(job, to_watch)
+        job.set(state="done", step="terminé")
+        job.log(action="end", result="done")
+        telegram(f"⏻ Extinction {target} terminée : " +
+                 ", ".join(f"{k} {v}" for k, v in job.d["nodes"].items()))
+    except Exception as e:
+        job.set(state="failed", step=f"erreur interne {type(e).__name__}")
+        job.log(action="end", result="error")
+
+
+# ------------------------------------------------------------------ verbes
+
+def out(o):
+    print(json.dumps(o, ensure_ascii=False, separators=(",", ":")) if isinstance(o, dict) else o)
+
+
+def main(argv):
+    os.makedirs(STATE, mode=0o750, exist_ok=True)
+    verb = argv[1] if len(argv) > 1 else ""
+    if verb == "start" and len(argv) == 4 and argv[2] in TARGETS and IP_RE.match(argv[3]):
+        busy = running_job()
+        if busy:
+            out(f"error=busy job={busy['id']}")
+            return 1
+        jid = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+        save({"id": jid, "target": argv[2], "caller": argv[3], "state": "queued", "step": "",
+              "nodes": {}, "blocked": None, "started": int(time.time())})
+        r = subprocess.run(["systemd-run", "--quiet", "--collect", f"--unit=wolpi-power-{jid}",
+                            "/usr/local/sbin/power-node", "run", argv[2], jid], check=False)
+        if r.returncode != 0:
+            out("error=systemd-run")
+            return 1
+        log(action="queued", job=jid, target=argv[2], caller=argv[3])
+        telegram(f"⏻ Extinction demandée : {argv[2]} (depuis {argv[3]}).")
+        out(f"job={jid}")
+        return 0
+    if verb == "run" and len(argv) == 4 and argv[2] in TARGETS and ID_RE.match(argv[3]):
+        run(argv[2], argv[3])
+        return 0
+    if verb == "job" and len(argv) == 3 and ID_RE.match(argv[2]):
+        j = load(argv[2])
+        if j and j.get("state") not in TERMINAL and not unit_active(j["id"]) and j.get("state") != "queued":
+            j["state"], j["step"] = "failed", "séquence interrompue (redémarrage du Pi ?)"
+        out(j or "error=unknown")
+        return 0
+    if verb == "last":
+        files = sorted(f for f in os.listdir(STATE) if f.endswith(".json"))
+        out(load(files[-1][:-5]) if files else "error=none")
+        return 0
+    if verb == "decide" and len(argv) == 5 and ID_RE.match(argv[2]) and argv[3] in ("force", "wait", "abort") \
+            and IP_RE.match(argv[4]):
+        if not load(argv[2]):
+            out("error=unknown"); return 1
+        if argv[3] == "abort":
+            open(path(argv[2], "abort"), "w").close()
+        else:
+            with open(path(argv[2], "decide"), "w") as f:
+                f.write(argv[3])
+        log(action="decide", job=argv[2], result=argv[3], caller=argv[4])
+        out(f"ok={argv[3]}")
+        return 0
+    if verb == "pi-off" and len(argv) == 3 and IP_RE.match(argv[2]):
+        busy = running_job()
+        if busy:
+            out(f"error=busy job={busy['id']}")
+            return 1
+        log(action="pi_off", target="wol-pi", caller=argv[2], result="shutdown")
+        telegram("⏻ wol-pi s'éteint (demande PurpleOps). Plus de réveil possible avant rallumage manuel.")
+        subprocess.run(["systemd-run", "--quiet", "--on-active=5", "/usr/sbin/shutdown", "-h", "now"], check=False)
+        out("result=shutdown")
+        return 0
+    if verb == "status":
+        out({t: reachable(t) for t in IPS})
+        return 0
+    out("error=rejected")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
