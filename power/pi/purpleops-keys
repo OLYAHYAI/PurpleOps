@@ -104,8 +104,9 @@ case "${1:-}" in
         lines=()
         IFS= read -r first || true
         lines+=("$first")
-        # Le reste d'un collage de plusieurs lignes arrive aussitôt.
-        while IFS= read -r -t 1 l; do lines+=("$l"); done || true
+        # Le reste d'un collage arrive aussitôt ; 3 s laissent le temps d'appuyer sur
+        # Entrée quand la dernière ligne collée n'avait pas de retour à la ligne.
+        while IFS= read -r -t 3 l; do lines+=("$l"); done || true
         n=0
         for raw in "${lines[@]}"; do
             line=$(normalize "$raw")

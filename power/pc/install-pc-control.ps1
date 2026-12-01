@@ -52,7 +52,8 @@ $lines = @(
     "restrict,from=`"$ip`",command=`"/usr/local/bin/wake-request`" $t $b purpleops-pc",
     "restrict,from=`"$ip`",command=`"/usr/local/bin/power-request`" $t $b purpleops-pc"
 )
-Set-Clipboard -Value ($lines -join "`n")
+# Retour à la ligne FINAL : sinon la 2de ligne reste dans le terminal jusqu'à Entrée.
+Set-Clipboard -Value (($lines -join "`n") + "`n")
 Write-Host ''
 Write-Host '=== Les 2 lignes du PC sont dans le presse-papiers. Dans la session qui s''ouvre :'
 Write-Host '    1. mot de passe sudo du Pi   2. clic droit (ou Ctrl+V) pour coller   3. Entree'
