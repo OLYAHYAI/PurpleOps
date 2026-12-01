@@ -2,8 +2,8 @@
 # éteindre les serveurs via wol-pi. PowerShell NORMAL (pas administrateur).
 #
 # 1. crée la clé du PC : %APPDATA%\PurpleOps\wolpi_ed25519 (lisible par toi seul) ;
-# 2. épingle la clé d'hôte de wol-pi (%APPDATA%\PurpleOps\wolpi_known_hosts), après
-#    l'avoir comparée à celle que le Pi annonce par ta connexion SSH habituelle ;
+# 2. épingle la clé d'hôte de wol-pi (%APPDATA%\PurpleOps\wolpi_known_hosts), lue par
+#    ta connexion SSH habituelle (déjà vérifiée) ;
 # 3. déclare le PC sur le Pi : ouvre une session SSH interactive « sudo purpleops-keys add »
 #    (mot de passe sudo du Pi), les 2 lignes du PC sont déjà dans le presse-papiers ;
 # 4. teste « status » avec la clé du PC.
@@ -33,14 +33,16 @@ if (-not (Test-Path $Key)) {
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 icacls $Key /inheritance:r /grant:r "*${sid}:F" | Out-Null
 
-# 2. Clé d'hôte de wol-pi, vérifiée par le canal déjà de confiance (f4blox@wol-pi).
-$scan = & (Join-Path $Ssh 'ssh-keyscan.exe') -t ed25519 $Pi 2>$null | Where-Object { "$_" -match '^\S+ ssh-ed25519 ' }
-if (-not $scan) { Write-Host "wol-pi ($Pi) injoignable : Tailscale connecte ?"; return }
-Set-Content -Path $Known -Value $scan -Encoding ascii
-$seen = ("$(& (Join-Path $Ssh 'ssh-keygen.exe') -lf $Known)" -split ' ')[1]
-$real = ("$(ssh $Admin 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' 2>$null)" -split ' ')[1]
-Write-Host "Cle d'hote de wol-pi : vue $seen / annoncee $real"
-if (-not $seen -or $seen -ne $real) { Remove-Item $Known; Write-Host "Empreintes differentes ou Pi muet : ARRET."; return }
+# 2. Clé d'hôte de wol-pi, lue par ta connexion SSH habituelle (f4blox@wol-pi), dont la
+#    clé d'hôte est déjà vérifiée par ton known_hosts : pas de ssh-keyscan (non authentifié,
+#    et muet sous Windows le 01/12).
+$hk = "$(ssh -o ConnectTimeout=15 $Admin 'cat /etc/ssh/ssh_host_ed25519_key.pub')".Trim()
+if ($hk -notmatch '^ssh-ed25519 [A-Za-z0-9+/=]+') {
+    Write-Host "Lecture impossible sur wol-pi. Teste a la main : ssh $Admin  (Tailscale connecte ?)"; return
+}
+$t0, $b0, $null = $hk -split ' '
+Set-Content -Path $Known -Value "$Pi $t0 $b0" -Encoding ascii
+Write-Host "Cle d'hote de wol-pi epinglee : $(& (Join-Path $Ssh 'ssh-keygen.exe') -lf $Known)"
 
 # 3. Déclaration du PC sur le Pi.
 $ip = "$(& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-Object -First 1)".Trim()
