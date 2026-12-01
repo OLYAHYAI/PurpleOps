@@ -1,24 +1,31 @@
 #!/bin/bash
 # purpleops-keys — gère les clés des appareils PurpleOps (téléphones, PC) sur wol-pi.
 #
-#   sudo purpleops-keys add        colle UNE ligne « restrict,from=… » (puis Entrée) :
-#                                  ajoutée au bon compte (wol = réveil, power = extinction)
-#                                  selon sa commande imposée. Les AUTRES appareils sont
-#                                  conservés ; seule une ancienne ligne du MÊME appareil
-#                                  (même IP from=, même rôle) est remplacée.
-#   sudo purpleops-keys list       appareils autorisés, par compte
-#   sudo purpleops-keys remove <ip>  retire les lignes de cet appareil (perte, vol)
+#   sudo purpleops-keys add        colle une ou plusieurs lignes (en-têtes compris : ils
+#                                  sont ignorés), puis Entrée. Chaque ligne « restrict,from=… »
+#                                  va au bon compte (wake-request → wol, power-request → power).
+#                                  Les AUTRES appareils sont conservés ; seule une ancienne
+#                                  ligne du MÊME appareil (même from=, même rôle) est remplacée.
+#   sudo purpleops-keys list       appareils autorisés, par compte (empreinte de clé)
+#   sudo purpleops-keys clean      retire les lignes parasites (en-têtes collés par erreur)
+#                                  et, par appareil et par rôle, les anciennes clés (garde la
+#                                  plus récente)
+#   sudo purpleops-keys remove <ip>          retire cet appareil (perte, vol)
+#   sudo purpleops-keys pc <ip> <compte>     déclare le PC portable comme cible d'extinction
 #
-# Les lignes qui ne viennent pas de PurpleOps (ex. n8n-wol) ne sont jamais modifiées.
+# Les lignes qui ne viennent pas de PurpleOps (n8n-wol, purple-orch-wol…) ne sont jamais
+# modifiées, sauf si ce ne sont pas des clés du tout (clean).
 # Sauvegarde avant chaque changement : /var/backups/purpleops-keys/
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 BK=/var/backups/purpleops-keys
 LINE_RE='^restrict,from="([0-9a-f.:]+)",command="/usr/local/bin/(wake-request|power-request)" (ecdsa-sha2-nistp256|ssh-ed25519) ([A-Za-z0-9+/=]+) ([A-Za-z0-9._@-]+)$'
+# Une vraie ligne authorized_keys : type de clé suivi d'une clé base64 (options possibles avant).
+KEY_RE='(^|[ ,"])(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]{40,}'
 
 file_of() { echo "/home/$1/.ssh/authorized_keys"; }
 
-ensure() { # compte -> fichier existant, droits corrects
+ensure() {
     local u=$1 f
     f=$(file_of "$u")
     install -d -o "$u" -g "$u" -m 0700 "/home/$u/.ssh"
@@ -34,37 +41,92 @@ write() { # compte fichier_temp : sauvegarde puis remplacement atomique
     mv -f "$tmp" "$f"
 }
 
+# Nettoie ce que le presse-papiers ou Termius ajoutent : \r, espaces insécables,
+# guillemets typographiques (un par un : en locale C, [“”] serait lu octet par octet),
+# espaces en bord de ligne.
+normalize() {
+    printf '%s' "$1" | tr -d '\r' | sed -e 's/\xc2\xa0/ /g' -e 's/“/"/g' -e 's/”/"/g' -e 's/„/"/g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+fpr() { ssh-keygen -lf /dev/stdin <<<"$1" 2>/dev/null | awk '{print substr($2, 1, 19) "…"}' || true; }
+
 list() {
-    local u f
+    local u f l from
     for u in wol power; do
         f=$(file_of "$u")
         echo "== $u ($([ "$u" = wol ] && echo réveil || echo extinction)) : $f"
         [ -f "$f" ] || { echo "   (aucun fichier)"; continue; }
-        awk '{ from="-"; if (match($0, /from="[^"]*"/)) from=substr($0, RSTART+6, RLENGTH-7);
-               printf "   %-16s %-20s %s…\n", from, $NF, substr($(NF-1), 1, 24) }' "$f"
+        while IFS= read -r l || [ -n "$l" ]; do
+            l=${l%$'\r'}
+            [ -z "$l" ] && continue
+            if [[ ! "$l" =~ $KEY_RE ]]; then echo "   PARASITE         ${l:0:40}  (→ purpleops-keys clean)"; continue; fi
+            from=-; [[ "$l" =~ from=\"([^\"]*)\" ]] && from=${BASH_REMATCH[1]}
+            printf '   %-16s %-17s %s\n' "$from" "${l##* }" "$(fpr "$l")"
+        done < "$f"
     done
+}
+
+add_one() {
+    local line=$1 ip cmd blob comment u f tmp
+    [[ "$line" =~ $LINE_RE ]]
+    ip=${BASH_REMATCH[1]}; cmd=${BASH_REMATCH[2]}; blob=${BASH_REMATCH[4]}; comment=${BASH_REMATCH[5]}
+    u=$([ "$cmd" = wake-request ] && echo wol || echo power)
+    id "$u" >/dev/null 2>&1 || { echo "Compte $u absent : ligne ignorée." >&2; return 0; }
+    ensure "$u"
+    f=$(file_of "$u"); tmp=$(mktemp "$f.XXXX")
+    grep -v -F -e "$blob" "$f" | grep -v -F -e "restrict,from=\"$ip\",command=\"/usr/local/bin/$cmd\"" > "$tmp" || true
+    printf '%s\n' "$line" >> "$tmp"
+    write "$u" "$tmp"
+    logger -t purpleops-keys "action=add account=$u from=$ip comment=$comment"
+    echo "OK : ajoutée au compte $u (appareil $ip)." >&2
+}
+
+clean_one() { # compte
+    local u=$1 f tmp
+    f=$(file_of "$u"); [ -f "$f" ] || return 0
+    tmp=$(mktemp "$f.XXXX")
+    # 1) garde les vraies clés ; 2) lignes PurpleOps : une seule par (from, commande), la dernière.
+    tr -d '\r' < "$f" | awk -v re="$KEY_RE" '
+        $0 ~ re { keep[++n] = $0
+                  if (match($0, /^restrict,from="[^"]*",command="[^"]*"/)) last[substr($0, RSTART, RLENGTH)] = n }
+        END { for (i = 1; i <= n; i++) {
+                  if (match(keep[i], /^restrict,from="[^"]*",command="[^"]*"/) && last[substr(keep[i], RSTART, RLENGTH)] != i) continue
+                  print keep[i] } }' > "$tmp"
+    if cmp -s "$f" "$tmp"; then rm -f "$tmp"; return 0; fi
+    echo "$u : $(( $(grep -c '' "$f") - $(grep -c '' "$tmp") )) ligne(s) retirée(s)" >&2
+    write "$u" "$tmp"
+    logger -t purpleops-keys "action=clean account=$u"
 }
 
 case "${1:-}" in
     add)
-        echo "Colle la ligne (copiée depuis PurpleOps › Réglages ou le PC), puis Entrée :" >&2
-        IFS= read -r line
-        line=$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        [[ "$line" =~ $LINE_RE ]] || { echo "Ligne refusée : format PurpleOps attendu (restrict,from=…,command=…)." >&2; exit 2; }
-        ip=${BASH_REMATCH[1]}; cmd=${BASH_REMATCH[2]}; blob=${BASH_REMATCH[4]}
-        u=$([ "$cmd" = wake-request ] && echo wol || echo power)
-        id "$u" >/dev/null 2>&1 || { echo "Compte $u absent." >&2; exit 1; }
-        ensure "$u"
-        f=$(file_of "$u"); tmp=$(mktemp "$f.XXXX")
-        # garde tout, sauf : même clé, ou même appareil (même from=) pour la même commande
-        grep -v -F -e "$blob" "$f" | grep -v -F -e "restrict,from=\"$ip\",command=\"/usr/local/bin/$cmd\"" > "$tmp" || true
-        printf '%s\n' "$line" >> "$tmp"
-        write "$u" "$tmp"
-        logger -t purpleops-keys "action=add account=$u from=$ip comment=${BASH_REMATCH[5]}"
-        echo "Ajoutée au compte $u (appareil $ip)." >&2
+        echo "Colle la ou les lignes (copiées depuis PurpleOps › Réglages ou le PC), puis Entrée :" >&2
+        lines=()
+        IFS= read -r first || true
+        lines+=("$first")
+        # Le reste d'un collage de plusieurs lignes arrive aussitôt.
+        while IFS= read -r -t 1 l; do lines+=("$l"); done || true
+        n=0
+        for raw in "${lines[@]}"; do
+            line=$(normalize "$raw")
+            [[ "$line" =~ $LINE_RE ]] || continue
+            add_one "$line"; n=$((n + 1))
+        done
+        if [ "$n" -eq 0 ]; then
+            echo "Aucune ligne PurpleOps reconnue. Ce qui a été reçu :" >&2
+            for raw in "${lines[@]}"; do
+                l=$(normalize "$raw"); echo "  [${#l} car.] ${l:0:70}" >&2
+            done
+            echo "Attendu : restrict,from=\"100.x.y.z\",command=\"/usr/local/bin/…-request\" ecdsa-sha2-nistp256 AAAA… purpleops-…" >&2
+            exit 2
+        fi
         list
         ;;
     list) list ;;
+    clean)
+        for u in wol power; do clean_one "$u"; done
+        list
+        ;;
     remove)
         ip=${2:-}
         [[ "$ip" =~ ^[0-9a-f.:]+$ ]] || { echo "usage : purpleops-keys remove <ip from=>" >&2; exit 2; }
@@ -78,5 +140,21 @@ case "${1:-}" in
         done
         list
         ;;
-    *) sed -n '3,12p' "$0"; exit 2 ;;
+    pc)
+        ip=${2:-}; shift 2 || true; acct="$*"
+        [[ "$ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage : purpleops-keys pc <ip tailscale du PC> <compte Windows>" >&2; exit 2; }
+        [[ "$acct" =~ ^[A-Za-z0-9._\ -]{1,40}$ ]] || { echo "Compte Windows invalide : « $acct »" >&2; exit 2; }
+        printf 'PC_IP=%s\nPC_USER=%s\n' "$ip" "$acct" > /etc/wol-pi/power-pc.env
+        chmod 0600 /etc/wol-pi/power-pc.env
+        k=$(ssh-keyscan -q -t ed25519 "$ip" 2>/dev/null | grep ' ssh-ed25519 ' || true)
+        [ -n "$k" ] || { echo "PC $ip injoignable sur le port 22 (OpenSSH Server, pare-feu ?)" >&2; exit 1; }
+        kh=/etc/wol-pi/power_known_hosts
+        { grep -v -F "$ip " "$kh" 2>/dev/null || true; echo "$k"; } > "$kh.new" && mv -f "$kh.new" "$kh"
+        echo "PC déclaré : $ip, compte « $acct »."
+        echo "Empreinte du PC vue par le Pi (doit être identique à celle affichée sur le PC) :"
+        ssh-keygen -lf /dev/stdin <<<"$k"
+        logger -t purpleops-keys "action=pc from=$ip"
+        sudo -u power env SSH_ORIGINAL_COMMAND=status /usr/local/bin/power-request
+        ;;
+    *) sed -n '3,20p' "$0"; exit 2 ;;
 esac

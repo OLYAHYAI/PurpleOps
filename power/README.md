@@ -83,32 +83,30 @@ proxmox-backup-manager garbage-collection start main
 pbs-power status                                      # state=busy tasks=1 reasons=tasks
 ```
 
-## 3 bis. PC portable (Windows, optionnel)
+## 3 bis. PC portable comme cible (Windows, optionnel)
 Extinction seule : `shutdown /s /t 60` (message à l'écran, annulable 1 min). Pas de réveil (Wi-Fi).
-Le Pi le joint par son **IP Tailscale** (le PC n'est pas toujours à la maison).
-1. Sur le Pi : `sudo cat /etc/wol-pi/power_ed25519.pub`.
-2. Sur le PC, PowerShell **administrateur**, dans le dossier contenant `pc-power.ps1` et
-   `install-pc-power.ps1` : `.\install-pc-power.ps1 -PiKey "ssh-ed25519 AAAA… wol-pi-power"`.
-   Installe OpenSSH Server, clé seulement, pare-feu 22 ouvert à wol-pi seul, commande imposée.
-3. Recopier sur le Pi la ligne affichée (`/etc/wol-pi/power-pc.env` : `PC_IP`, `PC_USER`), puis
-   `ssh-keyscan -t ed25519 <PC_IP> | sudo tee -a /etc/wol-pi/power_known_hosts` (comparer l'empreinte).
-4. L'appli affiche la carte « PC portable » dès que le Pi la connaît (`status`).
-
-L'état des machines affiché par l'appli vient désormais du **Pi** (`status`, toutes les 2 min) avant la
-sonde du téléphone : la sonde passe par Tailscale sur chaque nœud et donnait pve « éteint » quand son
-Tailscale était hors ligne.
+Le Pi le joint par son **IP Tailscale**.
+- Sur le Pi, une fois : copie lisible de la clé PUBLIQUE du Pi,
+  `install -m 0644 -D /etc/wol-pi/power_ed25519.pub /usr/local/share/wol-pi/power_ed25519.pub`.
+- Sur le PC, PowerShell **administrateur**, dans le dossier de `pc-power.ps1` + `install-pc-power.ps1` :
+  `.\install-pc-power.ps1`. Il installe OpenSSH Server (clé seulement, pare-feu 22 limité à
+  wol-pi, commande imposée), puis ouvre une session SSH interactive `sudo purpleops-keys pc <ip> <compte>`
+  (mot de passe sudo du Pi) qui écrit `/etc/wol-pi/power-pc.env` et épingle la clé d'hôte du PC.
+- L'appli affiche la carte « PC portable » dès que le Pi la connaît (`status`).
 
 ## 3 ter. Plusieurs appareils : `purpleops-keys` (wol-pi)
-`sudo purpleops-keys add` puis coller UNE ligne (téléphone ou PC) : elle va au bon compte
-(`wake-request` → `wol`, `power-request` → `power`). Les autres appareils sont **conservés** ;
-seule l'ancienne ligne du même appareil (même `from=`) est remplacée (ré-appairage).
-`sudo purpleops-keys list` : qui est autorisé. `sudo purpleops-keys remove <ip>` : appareil perdu.
+`sudo purpleops-keys add` puis coller une ou plusieurs lignes (les en-têtes copiés avec sont
+ignorés) : chaque ligne va au bon compte (`wake-request` → `wol`, `power-request` → `power`).
+Les autres appareils sont **conservés** ; seule l'ancienne ligne du même appareil (même `from=`,
+même rôle) est remplacée. `list` : qui est autorisé (empreintes). `clean` : retire les lignes
+parasites et les anciennes clés d'un même appareil. `remove <ip>` : appareil perdu.
 Sauvegarde avant chaque changement dans `/var/backups/purpleops-keys/`.
+Le `sudo` du Pi demande un mot de passe : les scripts PC ouvrent donc une session `ssh -t`.
 
 ## 3 quater. screenview.exe (page « Homelab »)
 `install-pc-control.ps1` (PowerShell normal) : clé du PC `%APPDATA%\PurpleOps\wolpi_ed25519`,
-clé d'hôte de wol-pi épinglée après comparaison, déclaration du PC sur le Pi par
-`purpleops-keys add` (via `ssh f4blox@wol-pi`), test `status`. L'exe appelle `ssh.exe` de
+clé d'hôte de wol-pi épinglée après comparaison, puis session `ssh -t … sudo purpleops-keys add`
+avec les 2 lignes du PC dans le presse-papiers, puis test `status`. L'exe appelle `ssh.exe` de
 Windows : `wol` pour Allumer, `power` pour Éteindre / Tout éteindre / suivi du job.
 
 ## 4. Tests depuis le Pi (avant l'appli)
