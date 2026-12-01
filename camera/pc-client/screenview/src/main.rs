@@ -24,6 +24,7 @@
 
 mod bar;
 mod home;
+mod homelab;
 mod ui;
 
 use std::io::{self, Read, Write};

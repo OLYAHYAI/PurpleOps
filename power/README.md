@@ -98,6 +98,19 @@ L'état des machines affiché par l'appli vient désormais du **Pi** (`status`, 
 sonde du téléphone : la sonde passe par Tailscale sur chaque nœud et donnait pve « éteint » quand son
 Tailscale était hors ligne.
 
+## 3 ter. Plusieurs appareils : `purpleops-keys` (wol-pi)
+`sudo purpleops-keys add` puis coller UNE ligne (téléphone ou PC) : elle va au bon compte
+(`wake-request` → `wol`, `power-request` → `power`). Les autres appareils sont **conservés** ;
+seule l'ancienne ligne du même appareil (même `from=`) est remplacée (ré-appairage).
+`sudo purpleops-keys list` : qui est autorisé. `sudo purpleops-keys remove <ip>` : appareil perdu.
+Sauvegarde avant chaque changement dans `/var/backups/purpleops-keys/`.
+
+## 3 quater. screenview.exe (page « Homelab »)
+`install-pc-control.ps1` (PowerShell normal) : clé du PC `%APPDATA%\PurpleOps\wolpi_ed25519`,
+clé d'hôte de wol-pi épinglée après comparaison, déclaration du PC sur le Pi par
+`purpleops-keys add` (via `ssh f4blox@wol-pi`), test `status`. L'exe appelle `ssh.exe` de
+Windows : `wol` pour Allumer, `power` pour Éteindre / Tout éteindre / suivi du job.
+
 ## 4. Tests depuis le Pi (avant l'appli)
 ```bash
 sudo -u power SSH_ORIGINAL_COMMAND="status" /usr/local/bin/power-request

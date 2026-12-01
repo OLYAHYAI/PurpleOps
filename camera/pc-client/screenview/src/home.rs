@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 
+use crate::homelab::{self, Lab};
 use crate::ui::{self, Btn, Canvas, Fonts, Rect};
 use crate::{connect_raw, err, log, set_window_icon, PROTO};
 
@@ -147,6 +148,7 @@ pub struct Home {
     name: String,
     shared: Arc<Mutex<Shared>>,
     wake: Sender<()>,
+    lab: Lab,
 }
 
 impl Home {
@@ -184,7 +186,7 @@ impl Home {
                 }
             });
         }
-        Home { phone, port, key, name, shared, wake }
+        Home { phone, port, key, name, shared, wake, lab: Lab::new() }
     }
 
     fn note(&self, line: &str) {
@@ -268,6 +270,10 @@ impl Home {
         let mut connect_err: Option<String> = None;
         let mut pressed: Option<usize> = None;
         let mut canvas = Canvas::new(W, H);
+        // Page affichée : écran du téléphone, ou homelab (allumer / éteindre les serveurs).
+        let mut on_lab = false;
+        // Extinction : un 2d clic dans les 4 s confirme (même principe que « Couper l'IA »).
+        let mut confirm_off: Option<(Action, Instant)> = None;
 
         while win.is_open() {
             let probe = self.shared.lock().unwrap().probe.clone();
@@ -305,12 +311,19 @@ impl Home {
             if confirm_ia.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
                 confirm_ia = None;
             }
+            if confirm_off.is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
+                confirm_off = None;
+            }
 
             // ---------------------------------------------------------- dessin
-            let layout = draw(
-                &mut canvas, fonts, &self.name, &probe, lost.as_deref(), remaining, auto,
-                connecting.is_some(), connect_err.as_deref(), confirm_ia.is_some(), is_busy, &journal,
-            );
+            let layout = if on_lab {
+                draw_lab(&mut canvas, fonts, &self.name, &self.lab.snapshot(), confirm_off.map(|(a, _)| a))
+            } else {
+                draw(
+                    &mut canvas, fonts, &self.name, &probe, lost.as_deref(), remaining, auto,
+                    connecting.is_some(), connect_err.as_deref(), confirm_ia.is_some(), is_busy, &journal,
+                )
+            };
 
             // ---------------------------------------------------------- souris
             let mouse = win.get_mouse_pos(MouseMode::Discard);
@@ -332,7 +345,7 @@ impl Home {
             }
             for k in win.get_keys_pressed(KeyRepeat::No) {
                 match k {
-                    Key::Enter | Key::NumPadEnter if !is_busy => clicked = Some(Action::Connect),
+                    Key::Enter | Key::NumPadEnter if !is_busy && !on_lab => clicked = Some(Action::Connect),
                     Key::Escape => auto = false,
                     _ => {}
                 }
@@ -360,9 +373,40 @@ impl Home {
                         confirm_ia = Some(Instant::now());
                     }
                 }
+                Some(Action::ToLab) => {
+                    on_lab = true;
+                    auto = false; // ne pas quitter la page pour l'image pendant qu'on pilote le homelab
+                    self.lab.set_visible(true);
+                }
+                Some(Action::ToScreen) => {
+                    on_lab = false;
+                    confirm_off = None;
+                    self.lab.set_visible(false);
+                }
+                Some(a @ (Action::Off(_) | Action::OffAll)) => {
+                    if confirm_off.is_some_and(|(c, _)| c == a) {
+                        confirm_off = None;
+                        let target = match a { Action::Off(i) => homelab::MACHINES[i].id, _ => "all" };
+                        self.lab.off(target);
+                    } else {
+                        confirm_off = Some((a, Instant::now()));
+                    }
+                }
+                Some(Action::Wake(i)) => self.lab.wake(vec![homelab::MACHINES[i].id]),
+                Some(Action::WakeAll) => self.lab.wake(vec!["f4blox", "pve", "proxmox"]),
+                Some(Action::Force) => {
+                    if confirm_off.is_some_and(|(c, _)| c == Action::Force) {
+                        confirm_off = None;
+                        self.lab.decide("force");
+                    } else {
+                        confirm_off = Some((Action::Force, Instant::now()));
+                    }
+                }
+                Some(Action::Retry) => self.lab.decide("wait"),
+                Some(Action::Cancel) => self.lab.decide("abort"),
                 None => {}
             }
-            if want_connect && connecting.is_none() {
+            if want_connect && connecting.is_none() && !on_lab {
                 if let Some(host) = self.phone.lock().unwrap().clone() {
                     let (tx, rx) = mpsc::channel();
                     let (port, key, name) = (self.port, self.key.clone(), self.name.clone());
@@ -390,6 +434,15 @@ enum Action {
     Auto,
     Rescue,
     IaOff,
+    ToLab,
+    ToScreen,
+    Wake(usize),
+    WakeAll,
+    Off(usize),
+    OffAll,
+    Force,
+    Retry,
+    Cancel,
 }
 
 struct Button {
@@ -426,7 +479,7 @@ pub(crate) fn humanize(l: &str) -> String {
     }
 }
 
-fn clock() -> String {
+pub(crate) fn clock() -> String {
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let local = s as i64 + local_offset_secs();
     let d = local.rem_euclid(86_400);
@@ -647,7 +700,7 @@ fn draw(
     // ---------------------------------------------------------------- pied
     let fy = H as f32 - 18.0;
     c.text(f, Face::Mono, 11.0, x, fy, FAINT, "F12 · revenir ici");
-    c.text_center(f, Face::Mono, 11.0, x, cw, fy, FAINT, "Échap · Retour");
+    buttons.push(Button { rect: Rect { x: W as f32 / 2.0 - 75.0, y: H as f32 - 38.0, w: 150.0, h: 30.0 }, label: "Homelab".into(), kind: Btn::Secondary, action: Action::ToLab, enabled: true });
     c.text_right(f, Face::Mono, 11.0, x + cw, fy, FAINT, concat!("v", env!("CARGO_PKG_VERSION")));
 
     for b in &buttons {
@@ -655,6 +708,170 @@ fn draw(
     }
     let _ = PROTO;
     Layout { buttons }
+}
+
+/// Page « Homelab » : une carte par machine (Allumer / Éteindre), suivi de l'extinction
+/// en cours, « Tout allumer » / « Tout éteindre », journal. `confirm` = action d'extinction
+/// en attente de son 2d clic.
+fn draw_lab(c: &mut Canvas, f: &mut Fonts, pc: &str, s: &homelab::Snapshot, confirm: Option<Action>) -> Layout {
+    use homelab::{Pi, MACHINES};
+    use ui::*;
+    let mut buttons = Vec::new();
+    let x = 22.0;
+    let cw = W as f32 - 2.0 * x;
+    c.background(BG_TOP);
+    c.logo(x + 17.0, 44.0, 17.0);
+    c.text(f, Face::Title, 19.0, x + 46.0, 44.0, TEXT, "PURPLEOPS");
+    c.kicker(f, x + 46.0, 62.0, MUTED, &format!("HOMELAB · PC {} · VIA WOL-PI", pc.to_uppercase()));
+    let (chip, col, light) = match &s.pi {
+        Pi::Ok => ("WOL-PI OK", OK, OK_SOFT),
+        Pi::Unknown => ("WOL-PI…", ACCENT, ACCENT_SOFT),
+        Pi::Unconfigured => ("À CONFIGURER", WARN, WARN_SOFT),
+        Pi::Error(_) => ("WOL-PI INJOIGNABLE", CRIT, CRIT_SOFT),
+    };
+    c.chip(f, x + cw, 30.0, chip, col, light, true);
+    let ready = s.pi == Pi::Ok && s.busy.is_none();
+    let job = s.job.as_ref();
+    let job_running = job.is_some_and(|j| !j.terminal());
+
+    // ------------------------------------------------------------- machines
+    let mut y = 86.0;
+    for (i, m) in MACHINES.iter().enumerate() {
+        let up = s.status.get(m.id).copied();
+        let h = 64.0;
+        c.rrect(x, y, cw, h, 14.0, Some((if up == Some(true) { SURFACE } else { BG }, 0.9)), Some((if up == Some(true) { BORDER } else { BORDER_STRONG }, if up == Some(true) { 1.0 } else { 0.5 })));
+        c.dot(x + 20.0, y + 22.0, 4.0, match up { Some(true) => OK, Some(false) => FAINT, None => BORDER_STRONG }, up != Some(true));
+        let nx = x + 32.0;
+        let nw = c.text(f, Face::Mono, 15.0, nx, y + 27.0, if up == Some(true) { TEXT } else { SOFT }, m.name);
+        let sub = f.fit(Face::Body, 11.5, m.sub, cw - (nx - x) - nw - 140.0);
+        c.text(f, Face::Body, 11.5, nx + nw + 8.0, y + 27.0, MUTED, &sub);
+        let line = job.filter(|j| !j.terminal() || j.node(m.id).is_some()).and_then(|j| j.node(m.id)).map(str::to_string)
+            .or_else(|| s.notes.get(m.id).cloned())
+            .unwrap_or_else(|| match up {
+                Some(true) => "allumé".into(),
+                Some(false) if m.id == "pbs" => "en veille (éteint)".into(),
+                Some(false) => "éteint".into(),
+                None => "état inconnu".into(),
+            });
+        let busy_line = job.and_then(|j| j.node(m.id)).is_some() || s.notes.contains_key(m.id);
+        let line = f.fit(Face::Mono, 11.0, &line.replace('✓', "ok"), cw - 150.0);
+        c.text(f, Face::Mono, 11.0, x + 18.0, y + 49.0, if busy_line { WARN_SOFT } else { MUTED }, &line);
+        let r = Rect { x: x + cw - 16.0 - 118.0, y: y + 15.0, w: 118.0, h: 34.0 };
+        if up == Some(true) {
+            let armed = confirm == Some(Action::Off(i));
+            buttons.push(Button { rect: r, label: if armed { "Confirmer ?".into() } else { "Éteindre".into() }, kind: if armed { Btn::Danger } else { Btn::OutlineDanger }, action: Action::Off(i), enabled: ready && !job_running });
+        } else {
+            buttons.push(Button { rect: r, label: "Allumer".into(), kind: Btn::Secondary, action: Action::Wake(i), enabled: ready });
+        }
+        y += h + 8.0;
+    }
+
+    // ------------------------------------------------------------- extinction en cours / aide
+    let jy = y + 4.0;
+    let jh = 132.0;
+    match job {
+        Some(j) => {
+            let blocked = j.state == "blocked";
+            let (edge, dotc) = if blocked { (CRIT, CRIT) } else if j.terminal() { (BORDER, OK) } else { (WARN, WARN) };
+            c.rrect(x, jy, cw, jh, 14.0, Some((SURFACE, 0.95)), Some((edge, 0.6)));
+            c.dot(x + 18.0, jy + 20.0, 4.0, dotc, false);
+            let t = format!("EXTINCTION · {}", if j.target == "all" { "TOUT".to_string() } else { j.target.to_uppercase() });
+            c.text(f, Face::Mono, 12.5, x + 30.0, jy + 25.0, TEXT, &t);
+            c.text_right(f, Face::Mono, 10.5, x + cw - 16.0, jy + 25.0, FAINT, &format!("job {}", homelab::tail(&j.id)));
+            let state = match j.state.as_str() {
+                "blocked" => format!("BLOQUÉ : invités {} de {} ne s'arrêtent pas", j.blocked.as_ref().map(|b| b.1.as_str()).unwrap_or("?"), j.blocked.as_ref().map(|b| b.0.as_str()).unwrap_or("?")),
+                "done" => "terminé".into(),
+                "cancelled" => format!("annulé · {}", j.step),
+                "failed" => format!("arrêté · {} (rien n'a été forcé)", j.step),
+                _ => if j.step.is_empty() { "en cours…".into() } else { j.step.clone() },
+            };
+            let state = f.fit(Face::Body, 12.0, &state.replace('✓', "ok"), cw - 32.0);
+            c.text(f, Face::Body, 12.0, x + 16.0, jy + 48.0, if blocked { CRIT_SOFT } else { SOFT }, &state);
+            for (k, (node, txt)) in j.nodes.iter().take(2).enumerate() {
+                let l = f.fit(Face::Mono, 11.0, &format!("{node} · {}", txt.replace('✓', "ok")), cw - 32.0);
+                c.text(f, Face::Mono, 11.0, x + 16.0, jy + 68.0 + k as f32 * 16.0, MUTED, &l);
+            }
+            let by = jy + jh - 42.0;
+            if blocked {
+                let bw = (cw - 32.0 - 16.0) / 3.0;
+                let armed = confirm == Some(Action::Force);
+                buttons.push(Button { rect: Rect { x: x + 16.0, y: by, w: bw, h: 32.0 }, label: if armed { "Confirmer ?".into() } else { "Forcer".into() }, kind: Btn::Danger, action: Action::Force, enabled: true });
+                buttons.push(Button { rect: Rect { x: x + 16.0 + bw + 8.0, y: by, w: bw, h: 32.0 }, label: "Réessayer".into(), kind: Btn::Secondary, action: Action::Retry, enabled: true });
+                buttons.push(Button { rect: Rect { x: x + 16.0 + 2.0 * (bw + 8.0), y: by, w: bw, h: 32.0 }, label: "Annuler".into(), kind: Btn::Ghost, action: Action::Cancel, enabled: true });
+            } else if !j.terminal() {
+                buttons.push(Button { rect: Rect { x: x + cw - 16.0 - 130.0, y: by, w: 130.0, h: 32.0 }, label: "Annuler".into(), kind: Btn::Ghost, action: Action::Cancel, enabled: true });
+                c.text(f, Face::Body, 11.0, x + 16.0, by + 21.0, FAINT, "La séquence tourne sur wol-pi.");
+            }
+        }
+        None => {
+            c.rrect(x, jy, cw, jh, 14.0, Some((SURFACE, 0.6)), Some((BORDER, 1.0)));
+            let help: [&str; 4] = match &s.pi {
+                Pi::Unconfigured => [
+                    "Ce PC n'est pas encore configuré.",
+                    "PowerShell (sans admin) : install-pc-control.ps1",
+                    "puis sur wol-pi : sudo purpleops-keys add",
+                    "(une fois par ligne affichée par le script).",
+                ],
+                Pi::Error(e) => ["wol-pi ne répond pas :", e.as_str(), "Vérifie Tailscale sur ce PC et sur le Pi.", ""],
+                _ => [
+                    "Allumer : Wake-on-LAN envoyé par wol-pi.",
+                    "Éteindre : wol-pi arrête les invités un par un,",
+                    "puis shutdown +1 du nœud (1 min pour annuler).",
+                    "2 clics pour éteindre · tout est tracé dans Wazuh.",
+                ],
+            };
+            for (k, l) in help.iter().enumerate() {
+                let l = f.fit(Face::Body, 12.0, l, cw - 32.0);
+                c.text(f, Face::Body, 12.0, x + 16.0, jy + 30.0 + k as f32 * 22.0, if k == 0 { SOFT } else { MUTED }, &l);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- tout allumer / tout éteindre
+    let ay = jy + jh + 12.0;
+    let half = (cw - 10.0) / 2.0;
+    let any_up = MACHINES.iter().take(3).any(|m| s.status.get(m.id) == Some(&true));
+    let armed = confirm == Some(Action::OffAll);
+    buttons.push(Button { rect: Rect { x, y: ay, w: half, h: 46.0 }, label: "Tout allumer".into(), kind: Btn::Primary, action: Action::WakeAll, enabled: ready });
+    buttons.push(Button { rect: Rect { x: x + half + 10.0, y: ay, w: half, h: 46.0 }, label: if armed { "Confirmer : TOUT ?".into() } else { "Tout éteindre".into() }, kind: if armed { Btn::Danger } else { Btn::OutlineDanger }, action: Action::OffAll, enabled: ready && any_up && !job_running });
+
+    // ------------------------------------------------------------- journal
+    let ly = ay + 46.0 + 14.0;
+    let lh = H as f32 - 48.0 - ly;
+    c.rrect(x, ly, cw, lh, 14.0, Some((CONSOLE, 1.0)), Some((BORDER, 1.0)));
+    c.kicker(f, x + 12.0, ly + 18.0, MUTED, "JOURNAL · HOMELAB");
+    if let Some(b) = &s.busy {
+        c.text_right(f, Face::Mono, 10.5, x + cw - 12.0, ly + 18.0, ACCENT_SOFT, &f.fit(Face::Mono, 10.5, b, cw / 2.0));
+    }
+    let n = (((lh - 30.0) / 17.0) as usize).max(1);
+    let lines: Vec<&String> = s.journal.iter().rev().take(n).collect();
+    for (i, l) in lines.iter().rev().enumerate() {
+        let t = f.fit(Face::Mono, 11.0, l, cw - 24.0);
+        let col = if l.contains("injoignable") || l.contains("refus") || l.contains("échec") { WARN_SOFT } else { CONSOLE_TEXT };
+        c.text(f, Face::Mono, 11.0, x + 12.0, ly + 40.0 + i as f32 * 17.0, col, &t);
+    }
+    if s.journal.is_empty() {
+        c.text(f, Face::Mono, 11.0, x + 12.0, ly + 40.0, FAINT, "prêt.");
+    }
+
+    // ------------------------------------------------------------- pied
+    let fy = H as f32 - 18.0;
+    buttons.push(Button { rect: Rect { x: W as f32 / 2.0 - 75.0, y: H as f32 - 38.0, w: 150.0, h: 30.0 }, label: "← Écran".into(), kind: Btn::Secondary, action: Action::ToScreen, enabled: true });
+    c.text_right(f, Face::Mono, 11.0, x + cw, fy, FAINT, concat!("v", env!("CARGO_PKG_VERSION")));
+
+    for b in &buttons {
+        c.button(f, b.rect, &b.label, b.kind, false, b.enabled);
+    }
+    Layout { buttons }
+}
+
+/// Aperçu de la page Homelab (tests).
+#[allow(dead_code)]
+pub fn render_lab_preview(s: &homelab::Snapshot, confirm_all: bool) -> Canvas {
+    let mut fonts = Fonts::load();
+    let mut c = Canvas::new(W, H);
+    draw_lab(&mut c, &mut fonts, "LENOVO", s, confirm_all.then_some(Action::OffAll));
+    c
 }
 
 /// Rendu de la page dans un tampon, sans fenêtre (aperçus et tests).
@@ -712,6 +929,18 @@ mod tests {
             "[11:02:44] secours : session coupée (LENOVO), luminosité rétablie, écran réveillé".to_string(),
         ];
         write_ppm("/tmp/screenview-perdu.ppm", &render_preview(&busy, Some("plus de signal du téléphone depuis 8 s"), &j2));
+        // Page Homelab : état normal, puis extinction bloquée.
+        use std::collections::HashMap;
+        let st: HashMap<String, bool> = [("f4blox", true), ("pve", true), ("proxmox", false), ("pbs", false)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let mut snap = homelab::Snapshot { pi: homelab::Pi::Ok, status: st, job: None, notes: HashMap::new(), busy: None,
+            journal: vec!["[17:20:02] proxmox · déjà allumé".into(), "[17:21:40] extinction de pbs : terminée".into()] };
+        write_ppm("/tmp/screenview-homelab.ppm", &render_lab_preview(&snap, false));
+        snap.job = homelab::Job::parse(r#"{"id":"20261201-172500-ab12","target":"all","state":"blocked","step":"invités de F4BLOX","nodes":{"pbs":"déjà éteint","f4blox":"invités qui résistent : 122"},"blocked":{"node":"f4blox","ids":"122"}}"#);
+        write_ppm("/tmp/screenview-homelab-bloque.ppm", &render_lab_preview(&snap, true));
+        snap.job = None;
+        snap.pi = homelab::Pi::Unconfigured;
+        snap.status.clear();
+        write_ppm("/tmp/screenview-homelab-config.ppm", &render_lab_preview(&snap, false));
     }
 
     /// Bout en bout contre un screenctl local :
